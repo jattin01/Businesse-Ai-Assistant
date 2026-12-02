@@ -310,6 +310,7 @@ _PRIVACY_HTML = """<!DOCTYPE html>
 </html>"""
 
 
+@router.head("/privacy-policy", include_in_schema=False)
 @router.get("/privacy-policy", response_class=HTMLResponse)
 async def privacy_policy() -> HTMLResponse:
     return HTMLResponse(content=_PRIVACY_HTML)

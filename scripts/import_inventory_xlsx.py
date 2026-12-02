@@ -47,7 +47,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--base-url",
         required=True,
-        help="API base URL, for example http://168.144.112.102",
+        help="API base URL, for example https://apnadukan.welovegoogle.ai",
     )
     parser.add_argument("--token", required=True, help="Bearer access token")
     parser.add_argument(
