@@ -44,4 +44,10 @@ def normalize_phone_number(phone_number: str) -> str:
     cleaned = "".join(char for char in phone_number if char.isdigit() or char == "+")
     if cleaned.startswith("++"):
         cleaned = cleaned.lstrip("+")
+    # Bare 10-digit Indian mobile → E.164 so it matches users created earlier
+    # via Firebase (stored as "+91XXXXXXXXXX").
+    if len(cleaned) == 10 and cleaned.isdigit():
+        cleaned = f"+91{cleaned}"
+    elif len(cleaned) == 12 and cleaned.startswith("91") and cleaned.isdigit():
+        cleaned = f"+{cleaned}"
     return cleaned

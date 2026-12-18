@@ -25,6 +25,9 @@ class Settings(BaseSettings):
     otp_expiry_minutes: int = 10
     otp_max_attempts: int = 5
     expose_test_otp: bool = True
+    # Temporary: when set, every phone number gets this OTP (no SMS is sent).
+    # Set FIXED_OTP="" in the environment once a real SMS provider is wired up.
+    fixed_otp: str = "123456"
 
     # MSG91
     msg91_auth_key: str = ""

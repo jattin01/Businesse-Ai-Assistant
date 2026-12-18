@@ -17,8 +17,8 @@ class SendOTPResponse(BaseModel):
 
 
 class VerifyOTPRequest(BaseModel):
-    phone_number: str | None = None
-    firebase_id_token: str
+    phone_number: str
+    otp: str
     purpose: str = "login"
 
 

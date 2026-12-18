@@ -16,7 +16,6 @@ from app.schemas.auth import (
     VerifyOTPRequest,
     VerifyOTPResponse,
 )
-from app.services.firebase_service import verify_firebase_id_token
 from app.services.jwt_service import create_access_token
 from app.services.otp_service import (
     generate_otp,
@@ -67,13 +66,13 @@ async def _get_or_create_user(
 
 
 # ---------------------------------------------------------------------------
-# send_otp — kept for API compatibility; OTP delivery now handled by Firebase
-# on the client side. This endpoint is no longer called by the mobile app.
+# send_otp — generates an OTP and stores its hash. While `settings.fixed_otp`
+# is set, every number gets that fixed code and no SMS is sent.
 # ---------------------------------------------------------------------------
 
 async def send_otp(db: AsyncSession, payload: SendOTPRequest) -> SendOTPResponse:
     channel, destination = _resolve_destination(payload.email, payload.phone_number)
-    otp = generate_otp()
+    otp = settings.fixed_otp or generate_otp()
     expires_at = get_otp_expiry()
 
     await db.execute(
@@ -104,27 +103,61 @@ async def send_otp(db: AsyncSession, payload: SendOTPRequest) -> SendOTPResponse
 
 
 # ---------------------------------------------------------------------------
-# verify_otp — Firebase-based: validates the ID token issued by the client
-# after Firebase SMS OTP verification, then issues our own JWT.
+# verify_otp — checks the OTP against the latest stored code, then issues
+# our own JWT.
 # ---------------------------------------------------------------------------
 
-async def verify_otp(db: AsyncSession, payload: VerifyOTPRequest) -> VerifyOTPResponse:
-    # 1. Verify the Firebase ID token; raises HTTP 401 on failure.
-    claims = await verify_firebase_id_token(
-        payload.firebase_id_token,
-        settings.firebase_project_id,
+async def _consume_otp(
+    db: AsyncSession,
+    destination: str,
+    purpose: str,
+    otp: str,
+) -> None:
+    """Validate [otp] against the newest active code; raise 401/429 on failure."""
+    now = datetime.now(UTC)
+    record = await db.scalar(
+        select(OTPCode)
+        .where(OTPCode.channel == "phone")
+        .where(OTPCode.destination == destination)
+        .where(OTPCode.purpose == purpose)
+        .where(OTPCode.consumed_at.is_(None))
+        .order_by(OTPCode.created_at.desc(), OTPCode.id.desc())
+        .limit(1)
     )
 
-    # 2. Extract phone number from the token (authoritative — ignore client field).
-    firebase_phone: str | None = claims.get("phone_number")
-    if not firebase_phone:
+    if record is None or record.expires_at < now:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Firebase token does not contain a verified phone number.",
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="OTP expired. Please request a new one.",
         )
 
-    # 3. Normalise and look up / create the user record.
-    phone_number = normalize_phone_number(firebase_phone)
+    if record.attempts >= settings.otp_max_attempts:
+        record.consumed_at = now
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many incorrect attempts. Please request a new OTP.",
+        )
+
+    if record.code_hash != hash_otp(destination, otp.strip()):
+        record.attempts += 1
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect OTP. Please check and try again.",
+        )
+
+    record.verified_at = now
+    record.consumed_at = now
+
+
+async def verify_otp(db: AsyncSession, payload: VerifyOTPRequest) -> VerifyOTPResponse:
+    phone_number = normalize_phone_number(payload.phone_number)
+
+    # 1. Check the OTP (marks it consumed on success).
+    await _consume_otp(db, phone_number, payload.purpose, payload.otp)
+
+    # 2. Look up / create the user record.
     user, is_new_user = await _get_or_create_user(db, "phone", phone_number)
     await db.commit()
 
