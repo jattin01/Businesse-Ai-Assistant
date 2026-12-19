@@ -11,7 +11,7 @@ Run it before and after every prompt or model change, and compare the score.
 From the repo root, on a machine with the server's `.env` (OpenAI key, DATABASE_URL):
 
 ```bash
-python -m eval.run_eval                       # 28 seed cases, tools off
+python -m eval.run_eval                       # 29 seed cases, tools off
 python -m eval.run_eval --user-id 12          # use shop 12's catalog + price tools (read-only)
 python -m eval.run_eval --tag stale-name      # one group only
 python -m eval.run_eval --verbose             # also print the model output of failures

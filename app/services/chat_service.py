@@ -24,6 +24,7 @@ from app.schemas.chat import (
     InventoryActionProduct,
     MurilAnalysisResponse,
     MurilEntityResponse,
+    ProductOptionGroup,
     ResponseItem,
     SkipProductRequest,
     TransactionDetail,
@@ -407,14 +408,16 @@ async def _ambiguous_items_question(
     db: AsyncSession,
     user_id: int,
     item_statuses: list[tuple[dict, str, dict]],
-) -> str | None:
+) -> tuple[str, list[ProductOptionGroup]] | None:
     """
-    Question to ask when a sale item matched the catalog only loosely.
+    Question to ask when a sale item matched the catalog only loosely, and the
+    catalog products to offer as buttons.
 
     Such items have no confirmed rate, so letting the sale through would record
     them at Rs0. Ask which catalog product was meant instead.
     """
-    lines: list[str] = []
+    groups: list[ProductOptionGroup] = []
+    unmatched: list[str] = []
     for item, status, catalog in item_statuses:
         if status != "ambiguous":
             continue
@@ -423,12 +426,14 @@ async def _ambiguous_items_question(
             catalog = await inventory_service.find_product_catalog_matches(db, user_id, name)
         options = [m["product_name"] for m in catalog.get("matches", [])[:5]]
         if options:
-            lines.append(f"'{name}' — kya aapka matlab {' ya '.join(options)} hai?")
+            groups.append(ProductOptionGroup(item_name=name, options=options))
         else:
-            lines.append(f"'{name}' inventory mein pakka nahi mila.")
-    if not lines:
+            unmatched.append(name)
+    if not groups and not unmatched:
         return None
-    return "\n".join(lines) + "\nSahi product ka naam likho."
+    lines = [f"'{g.item_name}' — kaunsa product? Neeche se chuniye ya naam likhiye." for g in groups]
+    lines += [f"'{n}' inventory mein pakka nahi mila. Sahi product ka naam likhiye." for n in unmatched]
+    return "\n".join(lines), groups
 
 
 # ── Bug 2 Step 4: Order summary for confirmation ──────────────────────────────
@@ -495,8 +500,8 @@ async def _ambiguous_question_for_parsed(
     db: AsyncSession,
     user_id: int,
     parsed: dict,
-) -> str | None:
-    """Product question for the first sale that has an ambiguous item and no
+) -> tuple[str, list[ProductOptionGroup]] | None:
+    """Product question (and options) for the first sale that has an ambiguous item and no
     not_found item (those get Add/Skip buttons instead)."""
     for tx in parsed.get("transactions") or []:
         if tx.get("type") != "sale":
@@ -507,9 +512,9 @@ async def _ambiguous_question_for_parsed(
         statuses = await _validate_sale_items(db, user_id, items)
         if any(status == "not_found" for _, status, _ in statuses):
             continue
-        question = await _ambiguous_items_question(db, user_id, statuses)
-        if question:
-            return question
+        asked = await _ambiguous_items_question(db, user_id, statuses)
+        if asked:
+            return asked
     return None
 
 
@@ -695,9 +700,12 @@ async def _process_tx(
         # (otherwise the line has no rate and the sale goes through at Rs0).
         # Not-found products are left to the Add/Skip flow below.
         if not any(status == "not_found" for _, status, _ in item_statuses):
-            question = await _ambiguous_items_question(db, user_id, item_statuses)
-            if question:
-                return None, None, ChatResponse(reply=question, clarification_needed=question), None
+            asked = await _ambiguous_items_question(db, user_id, item_statuses)
+            if asked:
+                question, groups = asked
+                return None, None, ChatResponse(
+                    reply=question, clarification_needed=question, product_options=groups,
+                ), None
 
         # ── Complete sale → Step 3 inventory check + Step 4 confirmation ──────
         if _is_complete_sale(tx):
@@ -823,15 +831,18 @@ async def _resume_after_inventory_change(
         )
 
     # Loosely matched products → ask which one was meant (no Rs0 lines)
-    question = await _ambiguous_items_question(db, user_id, item_statuses)
-    if question:
+    asked = await _ambiguous_items_question(db, user_id, item_statuses)
+    if asked:
+        question, groups = asked
         msg = f"{prefix_msg}\n{question}"
         # Log it as a pending clarification so the user's typed answer is merged
         # into this transaction on the next turn.
         await _log(db, user_id, prefix_msg, {
             "transactions": [tx], "confidence": "medium", "clarification_needed": question,
         }, msg)
-        return ChatResponse(reply=msg, clarification_needed=msg, pending_transaction=tx)
+        return ChatResponse(
+            reply=msg, clarification_needed=msg, pending_transaction=tx, product_options=groups,
+        )
 
     # Found items with no price → block
     no_price_names: list[str] = []
@@ -1176,13 +1187,15 @@ async def handle_message(
             # A sale item matched the catalog only loosely ("masmati rice" → several
             # basmati products): ask which product, with the options, instead of
             # the AI's own question (it asked for a rate and showed no options).
-            product_q = await _ambiguous_question_for_parsed(db, user_id, parsed)
-            if product_q:
+            asked = await _ambiguous_question_for_parsed(db, user_id, parsed)
+            if asked:
+                product_q, groups = asked
                 await _log(db, user_id, raw_message, {**parsed, "clarification_needed": product_q}, product_q)
                 return ChatResponse(
                     reply=product_q,
                     confidence="low",
                     clarification_needed=product_q,
+                    product_options=groups,
                     muril_analysis=muril_response,
                 )
 

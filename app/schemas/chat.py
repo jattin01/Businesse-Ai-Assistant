@@ -114,6 +114,13 @@ class InventoryActionProduct(BaseModel):
     buttons: list[InventoryActionButton] = []
 
 
+class ProductOptionGroup(BaseModel):
+    """Catalog products the user may have meant by item_name; the app shows them
+    as buttons and sends the tapped name as the next message."""
+    item_name: str
+    options: list[str] = []
+
+
 # ── Main response ──────────────────────────────────────────────────────────────
 
 class ChatResponse(BaseModel):
@@ -129,6 +136,8 @@ class ChatResponse(BaseModel):
     # Bug 3: populated when one or more sale products are not found in inventory.
     # Each entry renders "Add to Inventory" + "Skip & Continue" action buttons in the UI.
     inventory_action_needed: list[InventoryActionProduct] = []
+    # Loosely matched sale items: tap-to-choose catalog products.
+    product_options: list[ProductOptionGroup] = []
 
 
 # ── Confirm-customer request ───────────────────────────────────────────────────
