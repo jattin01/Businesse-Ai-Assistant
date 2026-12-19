@@ -50,6 +50,17 @@ _PAID_AMOUNT_RE = re.compile(
     r"(?:diy[ae]|di\b|de\s+(?:diy[ae]|di|gaya|gayi)|mil[ae]|jama|paid|cash|online|bhej)",
     re.IGNORECASE,
 )
+# The paid number itself, Roman or Devanagari: "350 rupaye hi diya",
+# "350 रुपये ही दिया", "sirf 500 diye", "1250 mile".
+_DEV_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
+_STATED_PAID_RE = re.compile(
+    r"(?<![\d.])(\d+(?:\.\d+)?)\s*"
+    r"(?:rs\.?|₹|rupa?y[ae]?|rupees?|रुपये|रुपए|रूपये|रुपया|रुपय|रु\.?)?\s*"
+    r"(?:(?:hi|he|bas|sirf|only|ही|हि)\s+)?"
+    r"(?:diy[ae]|diye|di\b|de\s+(?:diy[ae]|di|gaya|gayi|gya)|mil[ae]|jama|bhej[ae]|"
+    r"दिया|दिये|दिए|दी|दे\s+(?:दिया|दिए|गया|गई|गयी)|मिले|मिला|जमा|भेजे|भेजा)",
+    re.IGNORECASE,
+)
 _PAID_PREFIX_RE = re.compile(r"\b(?:paid|received|mila|mile)\s+(?:rs\.?|₹)?\s*\d+", re.IGNORECASE)
 _PAID_FULL_RE = re.compile(
     r"\b(?:pura|poora|pure|poore|full|saara|sara|saare|sab|paid\s+in\s+full)\b"
@@ -59,10 +70,18 @@ _PAID_FULL_RE = re.compile(
 )
 
 
+def _stated_paid_amount(text: str) -> float | None:
+    """The one paid amount the message states as a number, else None (none,
+    or several different ones: then the AI's split is kept)."""
+    values = {float(m.group(1)) for m in _STATED_PAID_RE.finditer(text.translate(_DEV_DIGITS))}
+    return values.pop() if len(values) == 1 else None
+
+
 def _paid_statement(text: str) -> str | None:
     """'amount' when a paid amount is given as a number, 'full' for "pura paisa
     diya" style, None when the message says nothing about payment."""
-    if _PAID_AMOUNT_RE.search(text) or _PAID_PREFIX_RE.search(text):
+    if (_PAID_AMOUNT_RE.search(text) or _PAID_PREFIX_RE.search(text)
+            or _stated_paid_amount(text) is not None):
         return "amount"
     if _PAID_FULL_RE.search(text):
         return "full"
@@ -75,13 +94,22 @@ def _annotate_paid_statement(
     """Mark sale transactions with paid_stated, carried over from the pending
     transaction when this message says nothing about payment."""
     stated = _paid_statement(raw_message)
+    amount = _stated_paid_amount(raw_message) if stated == "amount" else None
     if stated is None and pending_clarification:
         prev = (pending_clarification.get("full_ai_response") or {}).get("transactions") or []
-        stated = next((t.get("paid_stated") for t in prev if t.get("paid_stated")), None)
+        source = next((t for t in prev if t.get("paid_stated")), None)
+        if source:
+            stated, amount = source.get("paid_stated"), source.get("paid_stated_amount")
     if stated is None:
         return
-    for tx in parsed.get("transactions") or []:
-        if tx.get("type") == "sale" and tx.get("amount_paid") is not None:
+    sales = [tx for tx in parsed.get("transactions") or [] if tx.get("type") == "sale"]
+    for tx in sales:
+        if len(sales) == 1 and stated == "amount" and amount is not None:
+            # The shopkeeper's own number wins over the model's split, which
+            # sometimes reads "350 ही दिया" as the bill total.
+            tx["amount_paid"] = amount
+            tx["paid_stated_amount"] = amount
+        if tx.get("amount_paid") is not None:
             tx.setdefault("paid_stated", stated)
 
 
@@ -617,7 +645,8 @@ def _apply_db_prices(
         amount_paid = fresh_total
     elif stated == "amount":
         # "1250 diya": keep what the shopkeeper said, even above the total
-        amount_paid = original_paid
+        said = tx.get("paid_stated_amount")
+        amount_paid = float(said) if said is not None else original_paid
     else:
         # Unknown wording: if paid ≥ AI-calculated total, lock to fresh total
         amount_paid = fresh_total if original_paid >= original_total and original_total > 0 else min(original_paid, fresh_total)

@@ -1,0 +1,35 @@
+"""The paid amount the shopkeeper says must be the paid amount shown."""
+from __future__ import annotations
+
+import pytest
+
+from app.services.chat_service import _annotate_paid_statement
+
+
+def _sale(paid, total):
+    return {"transactions": [{"type": "sale", "amount_paid": paid, "total_amount": total}]}
+
+
+@pytest.mark.parametrize("message, expected", [
+    ("राम ने दो kg बासमती rice, एक kg घी और उसने 350 रुपये ही दिया। बाकी बाद में देगा।", 350),
+    ("Akash ne 2kg basmati rice 1kg aata liya or usne 1250 diya", 1250),
+    ("Ram ko 2 kg cheeni di, 350 rupaye hi diye", 350),
+    ("sirf ३०० दिए", 300),
+])
+def test_stated_amount_wins_over_model_split(message, expected):
+    parsed = _sale(paid=2324, total=350)   # model read the paid amount as the total
+    _annotate_paid_statement(parsed, message, None)
+    tx = parsed["transactions"][0]
+    assert (tx["amount_paid"], tx["paid_stated"]) == (expected, "amount")
+
+
+def test_full_payment_words_keep_full():
+    parsed = _sale(paid=90, total=90)
+    _annotate_paid_statement(parsed, "Ram ko 2 kg cheeni di, pura paisa mila", None)
+    assert parsed["transactions"][0]["paid_stated"] == "full"
+
+
+def test_two_different_amounts_keep_model_split():
+    parsed = _sale(paid=100, total=200)
+    _annotate_paid_statement(parsed, "Raju ne 500 diye aur Sunita ko 2 kg cheeni di 100 diye", None)
+    assert parsed["transactions"][0]["amount_paid"] == 100
