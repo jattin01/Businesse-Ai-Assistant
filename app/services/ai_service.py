@@ -30,6 +30,9 @@ async def _chat(**kwargs: Any):
     global _temperature_supported
     if "max_tokens" in kwargs:
         kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
+    if "tools" in kwargs:
+        # Chat Completions rejects function tools unless reasoning is off.
+        kwargs.setdefault("reasoning_effort", "none")
     if not _temperature_supported:
         kwargs.pop("temperature", None)
     try:
