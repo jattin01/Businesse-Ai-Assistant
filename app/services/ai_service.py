@@ -1515,32 +1515,39 @@ async def _regen_without_devanagari(messages: list[dict], raw: str) -> dict | No
 
 # ── Product name substitution guard ──────────────────────────────────────────
 
-def _apply_found_catalog_names(parsed: dict, catalog_results: list[dict]) -> dict:
+async def _apply_found_catalog_names(
+    parsed: dict, db: AsyncSession | None, user_id: int | None,
+) -> dict:
     """
-    Step 2 found a safe match (≥ 0.80, only identity / small-typo matches get
-    there) but the AI still wrote the user's spelling as not_found / ambiguous,
-    e.g. "brwon rice". Use the catalog product and its price instead.
+    The AI marked an item not_found / ambiguous, e.g. kept the user's spelling
+    "brwon rice". If the catalog has a safe match for that name (≥ 0.80: only
+    identity or small-typo matches get there), use the catalog product and price.
     """
-    found: dict[str, dict] = {}
-    for r in catalog_results:
-        matches = r["catalog_matches"].get("matches") or []
-        if r["catalog_matches"].get("top_match_confidence", 0.0) >= 0.80 and matches:
-            name = (r["extracted"].get("product") or "").lower().strip()
-            if name:
-                found[name] = matches[0]
-    if not found:
+    if db is None or user_id is None:
         return parsed
+    from app.services import inventory_service as _inventory_service  # noqa: PLC0415
 
     for tx in parsed.get("transactions") or []:
         for item in tx.get("items") or []:
             if item.get("price_source") not in ("not_found", "ambiguous"):
                 continue
-            best = found.get((item.get("name") or "").lower().strip())
-            if best is None:
+            name = (item.get("name") or "").strip()
+            if not name:
                 continue
+            try:
+                catalog = await _inventory_service.find_product_catalog_matches(
+                    db, user_id, _normalize_product_name(name)
+                )
+            except Exception as exc:  # keep the AI's answer
+                _logger.warning("catalog re-check failed for '%s': %s", name, exc)
+                continue
+            matches = catalog.get("matches") or []
+            if catalog.get("top_match_confidence", 0.0) < 0.80 or not matches:
+                continue
+            best = matches[0]
             price = best.get("last_sale_price") or best.get("last_purchase_price")
             qty = item.get("quantity")
-            _logger.info("catalog match: '%s' → '%s'", item.get("name"), best["product_name"])
+            _logger.info("catalog match: '%s' → '%s'", name, best["product_name"])
             item["name"] = best["product_name"]
             item["price_source"] = "inventory"
             item["rate_per_unit"] = float(price) if price else None
@@ -1805,7 +1812,6 @@ async def parse_message(
                 # ── Product name substitution guard ───────────────────────────
                 if catalog_results:
                     parsed = _fix_substituted_product_names(parsed, catalog_results)
-                    parsed = _apply_found_catalog_names(parsed, catalog_results)
 
                 # ── Bug 1 post-processing: Devanagari scan ────────────────────
                 if _any_devanagari(parsed):
@@ -1817,7 +1823,7 @@ async def parse_message(
                         _logger.debug("Regeneration succeeded — Devanagari removed")
                         if catalog_results:
                             regen = _fix_substituted_product_names(regen, catalog_results)
-                            regen = _apply_found_catalog_names(regen, catalog_results)
+                        regen = await _apply_found_catalog_names(regen, db, user_id)
                         return regen
                     # Regeneration still had Devanagari or failed — strip characters
                     _logger.warning(
@@ -1826,9 +1832,10 @@ async def parse_message(
                     stripped = _strip_devanagari_from_parsed(regen if regen is not None else parsed)
                     if catalog_results:
                         stripped = _fix_substituted_product_names(stripped, catalog_results)
-                        stripped = _apply_found_catalog_names(stripped, catalog_results)
+                    stripped = await _apply_found_catalog_names(stripped, db, user_id)
                     return stripped
 
+                parsed = await _apply_found_catalog_names(parsed, db, user_id)
                 return parsed
 
             _logger.error("AI returned unparseable JSON: %s", raw[:300])
