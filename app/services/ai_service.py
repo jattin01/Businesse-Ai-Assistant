@@ -1608,13 +1608,12 @@ async def parse_message(
                     if item.get("product", "").strip()
                 ]
 
-                # Run all catalog lookups in parallel instead of sequentially
-                catalog_data_list = await asyncio.gather(
-                    *[
-                        _inventory_service.find_product_catalog_matches(db, user_id, normalized)
-                        for _, normalized in valid_items
-                    ]
-                )
+                # Sequential on purpose: an AsyncSession cannot run queries
+                # concurrently, and gather() here made lookups fail silently.
+                catalog_data_list = [
+                    await _inventory_service.find_product_catalog_matches(db, user_id, normalized)
+                    for _, normalized in valid_items
+                ]
 
                 _catalog_results: list[dict] = []
                 for (item, normalized), catalog_data in zip(valid_items, catalog_data_list):
@@ -1663,18 +1662,17 @@ async def parse_message(
                 tool_calls = response.choices[0].message.tool_calls or []
                 if tool_calls:
                     messages.append(response.choices[0].message)
-                    # Execute all tool calls in parallel (e.g. 11 get_recent_price calls at once)
-                    tool_results = await asyncio.gather(
-                        *[
-                            execute_tool(
-                                tc.function.name,
-                                json.loads(tc.function.arguments),
-                                db,
-                                user_id,
-                            )
-                            for tc in tool_calls
-                        ]
-                    )
+                    # Sequential on purpose: all tools share one AsyncSession,
+                    # which cannot run queries concurrently.
+                    tool_results = [
+                        await execute_tool(
+                            tc.function.name,
+                            json.loads(tc.function.arguments),
+                            db,
+                            user_id,
+                        )
+                        for tc in tool_calls
+                    ]
                     for tc, tool_result in zip(tool_calls, tool_results):
                         _logger.debug("Tool %s → %s", tc.function.name, tool_result[:120])
                         messages.append({
