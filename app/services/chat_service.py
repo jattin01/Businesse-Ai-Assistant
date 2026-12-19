@@ -491,6 +491,28 @@ def _build_transaction_draft(tx: dict) -> TransactionDraft:
     )
 
 
+async def _ambiguous_question_for_parsed(
+    db: AsyncSession,
+    user_id: int,
+    parsed: dict,
+) -> str | None:
+    """Product question for the first sale that has an ambiguous item and no
+    not_found item (those get Add/Skip buttons instead)."""
+    for tx in parsed.get("transactions") or []:
+        if tx.get("type") != "sale":
+            continue
+        items = [i for i in tx.get("items") or [] if (i.get("name") or "").strip()]
+        if not any(i.get("price_source") == "ambiguous" for i in items):
+            continue
+        statuses = await _validate_sale_items(db, user_id, items)
+        if any(status == "not_found" for _, status, _ in statuses):
+            continue
+        question = await _ambiguous_items_question(db, user_id, statuses)
+        if question:
+            return question
+    return None
+
+
 # ── Bug 4: Server-side DB price verification ─────────────────────────────────
 
 def _apply_db_prices(
@@ -1148,6 +1170,19 @@ async def handle_message(
                     reply=_q2,
                     confidence="low",
                     clarification_needed=_q2,
+                    muril_analysis=muril_response,
+                )
+
+            # A sale item matched the catalog only loosely ("masmati rice" → several
+            # basmati products): ask which product, with the options, instead of
+            # the AI's own question (it asked for a rate and showed no options).
+            product_q = await _ambiguous_question_for_parsed(db, user_id, parsed)
+            if product_q:
+                await _log(db, user_id, raw_message, {**parsed, "clarification_needed": product_q}, product_q)
+                return ChatResponse(
+                    reply=product_q,
+                    confidence="low",
+                    clarification_needed=product_q,
                     muril_analysis=muril_response,
                 )
 
