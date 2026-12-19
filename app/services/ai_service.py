@@ -1350,13 +1350,34 @@ def _preprocess(message: str) -> str:
     return text
 
     
+# The model sometimes writes an emoji as "\u001f4b0" (meant U+1F4B0 💰), which
+# decodes to control char U+001F + "4b0" and shows as "4b0" in the app.
+_BROKEN_EMOJI_RE = re.compile(r"\x1f([0-9a-fA-F]{3})")
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _repair_text(text: str) -> str:
+    text = _BROKEN_EMOJI_RE.sub(lambda m: chr(0x1F000 + int(m.group(1), 16)), text)
+    return _CONTROL_RE.sub("", text)
+
+
+def _repair_strings(data: Any) -> Any:
+    if isinstance(data, str):
+        return _repair_text(data)
+    if isinstance(data, dict):
+        return {k: _repair_strings(v) for k, v in data.items()}
+    if isinstance(data, list):
+        return [_repair_strings(v) for v in data]
+    return data
+
+
 def _extract_json(raw: str) -> dict | None:
     raw = re.sub(r"```(?:json)?\s*|\s*```", "", raw).strip()
     match = re.search(r"\{.*\}", raw, re.DOTALL)
     if not match:
         return None
     try:
-        return json.loads(match.group())
+        return _repair_strings(json.loads(match.group()))
     except json.JSONDecodeError:
         return None
 
