@@ -5,6 +5,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -38,6 +39,9 @@ _logger = logging.getLogger(__name__)
 
 _VALID_TYPES = {"sale", "payment", "purchase", "expense", "query"}
 _HISTORY_LIMIT = 12
+# Older turns are a different conversation: feeding them to the AI makes it
+# reuse stale customer names in new transactions.
+_HISTORY_WINDOW = timedelta(minutes=30)
 
 
 @dataclass(slots=True)
@@ -204,7 +208,10 @@ def _format_muril_analysis(analysis: dict) -> MurilAnalysisResponse | None:
 async def _get_recent_logs(db: AsyncSession, user_id: int) -> list[MessageLog]:
     result = await db.execute(
         select(MessageLog)
-        .where(MessageLog.user_id == user_id)
+        .where(
+            MessageLog.user_id == user_id,
+            MessageLog.created_at >= datetime.now(timezone.utc) - _HISTORY_WINDOW,
+        )
         .order_by(MessageLog.created_at.desc(), MessageLog.id.desc())
         .limit(_HISTORY_LIMIT)
     )

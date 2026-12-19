@@ -586,7 +586,7 @@ _ITEM_UNITS = re.compile(
 )
 _FOLLOW_UP_HINTS = re.compile(
     r"\b(haan|han|hmm|ok|theek|thik|ye|yeh|wo|woh|usne|uska|iska|isko|"
-    r"unka|unhone|usi|inhe|inko|itna|utna|same|baki|baaki|udhar|aur|phir|fir)\b",
+    r"unka|unhone|usi|inhe|inko|itna|utna|same|phir|fir)\b",
     re.IGNORECASE,
 )
 
@@ -775,6 +775,10 @@ RULE C3 — CONTEXT-AWARE NAME RESOLUTION (read carefully):
   c) Current message is a short reply (1–4 words) to your own "naam batao" question in
      the previous turn → treat the reply AS the customer name directly.
   d) No name found anywhere in context → ask ONCE, clearly.
+  e) ⛔ NEVER take a customer name from history in any other case. A new, complete
+     message ("Ramesh ko 2 kg cheeni udhaar diya", "500 ka saman becha") is a NEW
+     transaction: use only the name written in it, or ask if it has none. Never copy a
+     name from an earlier transaction, from history, or from the examples in this prompt.
 
 RULE C4 — NEVER ASK THE SAME QUESTION TWICE — ACCUMULATE STATE:
   • If you asked "naam batao" in the previous turn AND user replied → that reply IS the name.
@@ -783,7 +787,9 @@ RULE C4 — NEVER ASK THE SAME QUESTION TWICE — ACCUMULATE STATE:
   • Do NOT re-ask for anything already answered in this conversation.
   • Do NOT create extra transactions from old history turns.
   • CRITICAL: Your own previous assistant messages in history contain partial transaction state
-    (customer_name, items[], amounts already resolved). READ them and CARRY THEM FORWARD.
+    (customer_name, items[], amounts already resolved). READ them and CARRY THEM FORWARD
+    ONLY while that transaction is still incomplete (you asked a question and this message
+    answers it). Once a transaction was completed, it is closed — never reuse its data.
     If history shows transactions[0].customer_name = "Rakesh", do NOT ask for the name again.
     If history shows items already collected, merge new items IN — don't replace them.
 
@@ -1385,6 +1391,7 @@ def _build_messages(
     client_hints: dict | None = None,
     shop_type: str = "general",
     product_context: str = "",
+    use_context: bool = True,
 ) -> list[dict[str, str]]:
     system_content = (
         _SYSTEM_PROMPT
@@ -1415,7 +1422,7 @@ def _build_messages(
             "content": json.dumps(full_ai_response),
         })
         messages.append({"role": "user", "content": clean})
-    elif history:
+    elif history and use_context:
         # Include recent history so the AI can infer customer from context
         # (e.g. pronoun follow-ups like "usne 200 aur diya" after a confirmed customer).
         messages.extend(history[-12:])
@@ -1635,6 +1642,7 @@ async def parse_message(
                 clean, history, pending_clarification,
                 muril_context, client_hints, shop_type,
                 product_context=product_context,
+                use_context=use_context,
             )
 
             if use_tools and not skip_tools:
