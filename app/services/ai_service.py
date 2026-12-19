@@ -242,6 +242,23 @@ async def extract_products_from_text(raw_message: str) -> list[dict]:
         return []
 
 
+def prefetch_products(message: str) -> "asyncio.Task[list[dict]] | None":
+    """Start Step 1 early, for a sale-like message, so it overlaps the history
+    fetch and MuRIL. Step 1 reads only the raw message, so the result is the
+    same as calling it inside parse_message: it just arrives sooner."""
+    if not _ITEM_UNITS.search(_preprocess(message)):
+        return None
+    return asyncio.create_task(extract_products_from_text(message))
+
+
+def _parsed_result(raw: str) -> dict | None:
+    """JSON from a reply, only if it has the shape of a full parse."""
+    parsed = _extract_json(raw)
+    if isinstance(parsed, dict) and isinstance(parsed.get("transactions"), list):
+        return parsed
+    return None
+
+
 def _build_product_context_section(catalog_results: list[dict]) -> str:
     """
     Build a system-prompt section from Step 1 + Step 2 pre-analysis results.
@@ -1574,8 +1591,11 @@ async def parse_message(
     shop_type: str = "general",
     db: AsyncSession | None = None,
     user_id: int | None = None,
+    prefetched_products: "asyncio.Task[list[dict]] | None" = None,
 ) -> dict | None:
     """
+    prefetched_products: Step 1 already started by prefetch_products().
+
     Full pipeline:
       Step 0  — Regex fast-path (simple queries / payments / expenses).
       Step 1  — Dedicated product-name extraction from raw transcription (sale messages).
@@ -1595,6 +1615,8 @@ async def parse_message(
     # ── Step 0: Regex fast-path ───────────────────────────────────────────────
     quick = None if use_context else _try_regex(clean)
     if quick is not None:
+        if prefetched_products is not None:
+            prefetched_products.cancel()
         _logger.debug("regex parsed: %s", quick["transactions"][0]["type"])
         return quick
 
@@ -1602,9 +1624,14 @@ async def parse_message(
     # Run only when message contains item units (sale-like) and DB is available.
     product_context = ""
     catalog_results: list[dict] = []  # kept for post-processing validation
+    if prefetched_products is not None and (db is None or user_id is None or not _ITEM_UNITS.search(clean)):
+        prefetched_products.cancel()
     if db is not None and user_id is not None and _ITEM_UNITS.search(clean):
         try:
-            extracted_items = await extract_products_from_text(message)
+            if prefetched_products is not None:
+                extracted_items = await prefetched_products
+            else:
+                extracted_items = await extract_products_from_text(message)
             _logger.debug("Step 1 extracted: %s", extracted_items)
 
             # Fix any substitutions the Step 1 LLM made BEFORE catalog lookup.
@@ -1673,6 +1700,14 @@ async def parse_message(
                 )
                 # Execute any tool calls the AI made
                 tool_calls = response.choices[0].message.tool_calls or []
+                # No tool needed and the reply is already a full parse: the
+                # second call would send the same messages again for the same
+                # answer, so use this one. Anything else falls through to it.
+                direct = None if tool_calls else _parsed_result(
+                    response.choices[0].message.content or ""
+                )
+                if direct is not None:
+                    _logger.debug("no tool call — using first reply")
                 if tool_calls:
                     messages.append(response.choices[0].message)
                     # Sequential on purpose: all tools share one AsyncSession,
@@ -1694,12 +1729,13 @@ async def parse_message(
                             "content": tool_result,
                         })
                 # Final JSON call (with or without tool results injected)
-                response = await _chat(
-                    messages=messages,
-                    temperature=0,
-                    max_tokens=2048,
-                    response_format={"type": "json_object"},
-                )
+                if direct is None:
+                    response = await _chat(
+                        messages=messages,
+                        temperature=0,
+                        max_tokens=2048,
+                        response_format={"type": "json_object"},
+                    )
             else:
                 # skip_tools=True OR no DB: single call with product_context pre-loaded
                 response = await _chat(

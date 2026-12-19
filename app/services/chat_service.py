@@ -918,6 +918,9 @@ async def handle_message(
         return ChatResponse(reply=reply)
 
     # ── Step 1 + 2 (concurrent) ───────────────────────────────────────────────
+    # Product extraction needs only the message, so it starts now and runs
+    # alongside history + MuRIL instead of after them.
+    products_task = ai_service.prefetch_products(raw_message)
     history_task = asyncio.create_task(_get_recent_logs(db, user_id))
     muril_task = asyncio.create_task(
         muril_service.analyze(raw_message, raw_text=raw_text, lang_hint=lang_hint)
@@ -935,6 +938,8 @@ async def handle_message(
             if item.get("price_source") == "not_found" and (item.get("name") or "").strip()
         ]
         if not_found_items:
+            if products_task is not None:
+                products_task.cancel()
             action_products = [_make_inventory_action_product(item) for item in not_found_items]
             msg = "Price chat mein nahi deta. Inventory mein add karo ya skip karo."
             await _log(db, user_id, raw_message, {"__pending_inv_tx": pending_tx}, msg)
@@ -971,6 +976,7 @@ async def handle_message(
         shop_type=shop_type,
         db=db,
         user_id=user_id,
+        prefetched_products=products_task,
     )
 
     if parsed is None:

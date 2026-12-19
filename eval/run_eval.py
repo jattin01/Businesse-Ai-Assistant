@@ -83,11 +83,14 @@ async def run_case(case: dict, args, deps: dict) -> dict:
     if deps["starter_re"].match(message.strip()):
         history, pending = [], None
 
+    # Timed like a real request: Step 1 starts first and overlaps MuRIL,
+    # as in chat_service.handle_message.
+    started = time.perf_counter()
+    products_task = ai_service.prefetch_products(message) if args.user_id is not None else None
     muril = None
     if deps.get("muril"):
         muril = await deps["muril"].analyze(message)
 
-    started = time.perf_counter()
     error = None
     parsed = None
     try:
@@ -103,6 +106,7 @@ async def run_case(case: dict, args, deps: dict) -> dict:
                         message, history=history or None, pending_clarification=pending,
                         muril_context=muril, shop_type=deps["shop_type"],
                         db=db, user_id=args.user_id,
+                        prefetched_products=products_task,
                     )
                 finally:
                     await db.rollback()
