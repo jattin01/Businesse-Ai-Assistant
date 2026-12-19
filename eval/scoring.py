@@ -21,6 +21,7 @@ from typing import Any
 _UNIT_ALIASES = {
     "kg": "kg", "kgs": "kg", "kilo": "kg", "kilos": "kg", "kilogram": "kg",
     "g": "gram", "gm": "gram", "gms": "gram", "gram": "gram", "grams": "gram",
+    "ml": "ml", "millilitre": "ml",
     "l": "litre", "ltr": "litre", "litre": "litre", "liter": "litre", "litres": "litre",
     "pc": "piece", "pcs": "piece", "piece": "piece", "pieces": "piece",
     "pkt": "packet", "packet": "packet", "packets": "packet",
@@ -55,6 +56,21 @@ def _num_eq(expected: Any, actual: Any) -> bool:
         return False
 
 
+# 250 gram == 0.25 kg: the same amount in a smaller unit.
+_TO_BASE = {"gram": ("kg", 0.001), "ml": ("litre", 0.001)}
+
+
+def _same_amount(exp_qty: Any, exp_unit: Any, qty: Any, unit: Any) -> bool:
+    def base(q: Any, u: Any) -> tuple[float, str | None]:
+        name, factor = _TO_BASE.get(_unit(u), (_unit(u), 1.0))
+        return float(q) * factor, name
+    try:
+        (a, ua), (b, ub) = base(exp_qty, exp_unit), base(qty, unit)
+    except (TypeError, ValueError):
+        return False
+    return ua == ub and abs(a - b) < 1e-6
+
+
 def _items_ok(expected: list[dict], actual: list[dict]) -> list[str]:
     problems = []
     remaining = list(actual)
@@ -63,9 +79,12 @@ def _items_ok(expected: list[dict], actual: list[dict]) -> list[str]:
         for item in remaining:
             if not _accepts(exp["name"], item.get("name")):
                 continue
-            if "quantity" in exp and not _num_eq(exp["quantity"], item.get("quantity")):
+            if "quantity" in exp and "unit" in exp:
+                if not _same_amount(exp["quantity"], exp["unit"], item.get("quantity"), item.get("unit")):
+                    continue
+            elif "quantity" in exp and not _num_eq(exp["quantity"], item.get("quantity")):
                 continue
-            if "unit" in exp and _unit(exp["unit"]) != _unit(item.get("unit")):
+            elif "unit" in exp and _unit(exp["unit"]) != _unit(item.get("unit")):
                 continue
             found = item
             break
