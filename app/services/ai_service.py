@@ -214,6 +214,9 @@ Examples (Devanagari — transliterate verbatim, do NOT substitute):
 """
 
 
+_NO_PRODUCT = {"", "null", "none", "n/a", "na", "unknown", "product", "item"}
+
+
 async def extract_products_from_text(raw_message: str) -> list[dict]:
     """
     Step 1: Dedicated product-name extraction from raw transcription.
@@ -232,10 +235,18 @@ async def extract_products_from_text(raw_message: str) -> list[dict]:
         )
         raw = resp.choices[0].message.content or "{}"
         data = json.loads(raw)
-        items = data.get("items", [])
-        for item in items:
-            if isinstance(item.get("product"), str):
-                item["product"] = item["product"].strip().lower()
+        items = []
+        for item in data.get("items", []):
+            product = item.get("product")
+            if not isinstance(product, str):
+                continue
+            product = product.strip().lower()
+            # "2 kg, 50 diye" has no product: the model may answer "null", and
+            # that must not replace the product carried from the question.
+            if product in _NO_PRODUCT:
+                continue
+            item["product"] = product
+            items.append(item)
         return items
     except Exception as exc:
         _logger.warning("Product extraction step failed: %s", exc)
@@ -255,6 +266,10 @@ def _parsed_result(raw: str) -> dict | None:
     """JSON from a reply, only if it has the shape of a full parse."""
     parsed = _extract_json(raw)
     if isinstance(parsed, dict) and isinstance(parsed.get("transactions"), list):
+        # Devanagari in the reply: let the JSON call answer, as before, rather
+        # than going through regeneration (it lost items in eval).
+        if _any_devanagari(parsed):
+            return None
         return parsed
     return None
 
