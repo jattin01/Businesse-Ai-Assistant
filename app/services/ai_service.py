@@ -792,6 +792,9 @@ RULE C4 — NEVER ASK THE SAME QUESTION TWICE — ACCUMULATE STATE:
     (customer_name, items[], amounts already resolved). READ them and CARRY THEM FORWARD
     ONLY while that transaction is still incomplete (you asked a question and this message
     answers it). Once a transaction was completed, it is closed — never reuse its data.
+  • If your pending question asked which product an item meant ("'X' — kya aapka matlab
+    A ya B hai?"), REPLACE that item's name with the product the user names. Do not keep
+    the old name as a separate item.
   • If the current message does NOT answer your pending question but starts a different
     transaction (new customer name, new amount/items, or a different type), DROP the
     pending transaction and handle only the new message.

@@ -386,6 +386,34 @@ async def _validate_sale_items(
     return results
 
 
+async def _ambiguous_items_question(
+    db: AsyncSession,
+    user_id: int,
+    item_statuses: list[tuple[dict, str, dict]],
+) -> str | None:
+    """
+    Question to ask when a sale item matched the catalog only loosely.
+
+    Such items have no confirmed rate, so letting the sale through would record
+    them at Rs0. Ask which catalog product was meant instead.
+    """
+    lines: list[str] = []
+    for item, status, catalog in item_statuses:
+        if status != "ambiguous":
+            continue
+        name = (item.get("name") or "").strip()
+        if not catalog.get("matches"):
+            catalog = await inventory_service.find_product_catalog_matches(db, user_id, name)
+        options = [m["product_name"] for m in catalog.get("matches", [])[:3]]
+        if options:
+            lines.append(f"'{name}' — kya aapka matlab {' ya '.join(options)} hai?")
+        else:
+            lines.append(f"'{name}' inventory mein pakka nahi mila.")
+    if not lines:
+        return None
+    return "\n".join(lines) + "\nSahi product ka naam likho."
+
+
 # ── Bug 2 Step 4: Order summary for confirmation ──────────────────────────────
 
 def _build_order_summary(tx: dict) -> str:
@@ -621,10 +649,19 @@ async def _process_tx(
                 pending_transaction=pending_tx_with_status,
             ), None
 
+        # Step 3: Verify every item exists in inventory (confidence ≥ 0.80)
+        item_statuses = await _validate_sale_items(db, user_id, raw_items)
+
+        # Loosely matched products: ask which one was meant, before anything else
+        # (otherwise the line has no rate and the sale goes through at Rs0).
+        # Not-found products are left to the Add/Skip flow below.
+        if not any(status == "not_found" for _, status, _ in item_statuses):
+            question = await _ambiguous_items_question(db, user_id, item_statuses)
+            if question:
+                return None, None, ChatResponse(reply=question, clarification_needed=question), None
+
         # ── Complete sale → Step 3 inventory check + Step 4 confirmation ──────
         if _is_complete_sale(tx):
-            # Step 3: Verify every item exists in inventory (confidence ≥ 0.80)
-            item_statuses = await _validate_sale_items(db, user_id, raw_items)
 
             # Bug 3: not-found products → return inline Add/Skip action buttons
             not_found_items = [(item, cat) for item, status, cat in item_statuses if status == "not_found"]
@@ -745,6 +782,17 @@ async def _resume_after_inventory_change(
             inventory_action_needed=action_products,
             pending_transaction=pending_tx_with_status,
         )
+
+    # Loosely matched products → ask which one was meant (no Rs0 lines)
+    question = await _ambiguous_items_question(db, user_id, item_statuses)
+    if question:
+        msg = f"{prefix_msg}\n{question}"
+        # Log it as a pending clarification so the user's typed answer is merged
+        # into this transaction on the next turn.
+        await _log(db, user_id, prefix_msg, {
+            "transactions": [tx], "confidence": "medium", "clarification_needed": question,
+        }, msg)
+        return ChatResponse(reply=msg, clarification_needed=msg, pending_transaction=tx)
 
     # Found items with no price → block
     no_price_names: list[str] = []
