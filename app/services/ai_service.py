@@ -6,7 +6,7 @@ import logging
 import re
 from typing import Any
 
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, BadRequestError
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,6 +18,29 @@ _logger = logging.getLogger(__name__)
 _client = AsyncOpenAI(api_key=settings.openai_api_key)
 
 _MODEL = "gpt-6-luna"
+
+# Newer models reject `max_tokens` (need `max_completion_tokens`) and some
+# accept only the default temperature. Once a model rejects temperature we
+# stop sending it for the rest of the process.
+_temperature_supported = True
+
+
+async def _chat(**kwargs: Any):
+    """chat.completions.create wrapper that adapts parameters to the model."""
+    global _temperature_supported
+    if "max_tokens" in kwargs:
+        kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
+    if not _temperature_supported:
+        kwargs.pop("temperature", None)
+    try:
+        return await _client.chat.completions.create(model=_MODEL, **kwargs)
+    except BadRequestError as exc:
+        if "temperature" in kwargs and "temperature" in str(exc):
+            _logger.warning("Model %s rejected temperature; retrying without it", _MODEL)
+            _temperature_supported = False
+            kwargs.pop("temperature")
+            return await _client.chat.completions.create(model=_MODEL, **kwargs)
+        raise
 
 # ── Bug 1: Devanagari post-processing ────────────────────────────────────────
 
@@ -193,8 +216,7 @@ async def extract_products_from_text(raw_message: str) -> list[dict]:
     Returns list of {product, quantity, unit} with clean, normalised product names.
     """
     try:
-        resp = await _client.chat.completions.create(
-            model=_MODEL,
+        resp = await _chat(
             messages=[
                 {"role": "system", "content": _PRODUCT_EXTRACT_SYSTEM},
                 {"role": "user", "content": raw_message},
@@ -1418,8 +1440,7 @@ async def _regen_without_devanagari(messages: list[dict], raw: str) -> dict | No
         {"role": "user", "content": _DEVANAGARI_REGEN_INSTRUCTION},
     ]
     try:
-        resp = await _client.chat.completions.create(
-            model=_MODEL,
+        resp = await _chat(
             messages=regen_msgs,
             temperature=0,
             max_tokens=1024,
@@ -1615,8 +1636,7 @@ async def parse_message(
 
             if use_tools and not skip_tools:
                 # Full tool-calling flow: allow LLM to call get_recent_price etc.
-                response = await _client.chat.completions.create(
-                    model=_MODEL,
+                response = await _chat(
                     messages=messages,
                     tools=TOOLS,
                     tool_choice="auto",
@@ -1647,8 +1667,7 @@ async def parse_message(
                             "content": tool_result,
                         })
                 # Final JSON call (with or without tool results injected)
-                response = await _client.chat.completions.create(
-                    model=_MODEL,
+                response = await _chat(
                     messages=messages,
                     temperature=0,
                     max_tokens=2048,
@@ -1656,8 +1675,7 @@ async def parse_message(
                 )
             else:
                 # skip_tools=True OR no DB: single call with product_context pre-loaded
-                response = await _client.chat.completions.create(
-                    model=_MODEL,
+                response = await _chat(
                     messages=messages,
                     temperature=0,
                     max_tokens=2048,
