@@ -42,6 +42,20 @@ _HISTORY_LIMIT = 12
 # Older turns are a different conversation: feeding them to the AI makes it
 # reuse stale customer names in new transactions.
 _HISTORY_WINDOW = timedelta(minutes=30)
+def _quantity_question(names: list[str], parsed: dict) -> str:
+    """Ask for missing quantities — and, when the payment is unknown too, for the
+    amount in the same message, so the shopkeeper answers once instead of twice."""
+    label = ", ".join(n for n in names if n)
+    amount_missing = any(
+        tx.get("type") == "sale" and tx.get("amount_paid") is None
+        for tx in (parsed.get("transactions") or [])
+    )
+    if amount_missing:
+        what = f"{label[:1].upper()}{label[1:]} kitna diya" if label else "Kaunsa product kitna diya"
+        return f"{what} aur paisa kitna mila? (jaise: 2 kg, 100 diye / udhaar)"
+    return f"Kitna diya? {label or 'Product'} ki quantity batao"
+
+
 _STARTER_RE = re.compile(
     r"^(sale\s*entry|payment\s*received|expense\s*add)(\s*karo)?[.!]?$",
     re.IGNORECASE,
@@ -1051,12 +1065,8 @@ async def handle_message(
                     for e in (muril_analysis or {}).get("entities", [])
                     if e.get("type") == "PRODUCT" and e.get("score", 0) >= 0.5
                 ]
-                _qty_q = (
-                    f"Kitna diya? {', '.join(p for p in _product_entities if p)} ki quantity batao"
-                    if _product_entities
-                    else "Kitna diya? Product ki quantity batao pehle"
-                )
-                await _log(db, user_id, raw_message, parsed, _qty_q)
+                _qty_q = _quantity_question(_product_entities, {"transactions": [{"type": "sale"}]})
+                await _log(db, user_id, raw_message, {**parsed, "clarification_needed": _qty_q}, _qty_q)
                 return ChatResponse(
                     reply=_qty_q,
                     confidence="low",
@@ -1083,9 +1093,8 @@ async def handle_message(
                 and item.get("price_source") != "not_found"
             ]
             if _missing_qty:
-                names = ", ".join(n for n in _missing_qty if n)
-                q = f"Kitna diya? {names} ki quantity batao"
-                await _log(db, user_id, raw_message, parsed, q)
+                q = _quantity_question(_missing_qty, parsed)
+                await _log(db, user_id, raw_message, {**parsed, "clarification_needed": q}, q)
                 return ChatResponse(
                     reply=q,
                     confidence=parsed.get("confidence", "low"),
@@ -1124,12 +1133,8 @@ async def handle_message(
                         for e in (muril_analysis or {}).get("entities", [])
                         if e.get("type") == "PRODUCT" and e.get("score", 0) >= 0.5
                     ]
-                if _inferred_items:
-                    _names = ", ".join(n for n in _inferred_items if n)
-                    _q2 = f"Kitna diya? {_names} ki quantity batao"
-                else:
-                    _q2 = "Kitna diya? Product ki quantity batao pehle"
-                await _log(db, user_id, raw_message, parsed, _q2)
+                _q2 = _quantity_question(_inferred_items, parsed)
+                await _log(db, user_id, raw_message, {**parsed, "clarification_needed": _q2}, _q2)
                 return ChatResponse(
                     reply=_q2,
                     confidence="low",

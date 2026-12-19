@@ -1004,6 +1004,16 @@ For PURCHASE / EXPENSE:
 NEVER ask for product before customer name on a sale.
 NEVER ask for something already answered in this conversation.
 
+ONE QUESTION PER TURN — save the shopkeeper's time:
+  • When several things are missing, ask for ALL of them in ONE clarification_needed,
+    in the order above. e.g. quantity + payment missing →
+    "Cheeni kitni di aur paisa kitna mila? (jaise: 2 kg, 100 diye / udhaar)"
+  • Udhaar/sale with an amount but no product ("Suresh ko 300 udhaar diye") → ask product
+    and quantity together: "Suresh ko Rs300 ka kaunsa maal diya? Product aur quantity batao".
+    Do NOT first ask "cash ya maal?" as a separate question.
+  • A reply like "2 kg, 50 diye" or "2 kg udhaar" answers BOTH parts: fill quantity and
+    amount_paid (udhaar / baad mein → amount_paid 0, is_credit true).
+
 ══════════════════════════════════════════════
 LANGUAGE RULE — MANDATORY FOR ALL TEXT
 ══════════════════════════════════════════════
