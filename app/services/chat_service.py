@@ -42,6 +42,10 @@ _HISTORY_LIMIT = 12
 # Older turns are a different conversation: feeding them to the AI makes it
 # reuse stale customer names in new transactions.
 _HISTORY_WINDOW = timedelta(minutes=30)
+_STARTER_RE = re.compile(
+    r"^(sale\s*entry|payment\s*received|expense\s*add)(\s*karo)?[.!]?$",
+    re.IGNORECASE,
+)
 
 
 @dataclass(slots=True)
@@ -880,6 +884,12 @@ async def handle_message(
             )
 
     pending_clarification = _get_pending_clarification(recent_logs)
+    history = _build_history(recent_logs)
+    # Quick-action chips ("Payment received", "Sale entry", "Expense add") start a
+    # new transaction: never treat them as the answer to an earlier question.
+    if _STARTER_RE.match(raw_message.strip()):
+        pending_clarification = None
+        history = []
 
     client_hints: dict | None = None
     if raw_text or script or lang_hint:
@@ -892,7 +902,7 @@ async def handle_message(
     # ── Step 3: AI parse ──────────────────────────────────────────────────────
     parsed = await ai_service.parse_message(
         raw_message,
-        history=_build_history(recent_logs),
+        history=history,
         pending_clarification=pending_clarification,
         muril_context=muril_analysis,
         client_hints=client_hints,

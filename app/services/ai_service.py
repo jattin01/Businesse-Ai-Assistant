@@ -30,9 +30,9 @@ async def _chat(**kwargs: Any):
     global _temperature_supported
     if "max_tokens" in kwargs:
         kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
-    if "tools" in kwargs:
-        # Chat Completions rejects function tools unless reasoning is off.
-        kwargs.setdefault("reasoning_effort", "none")
+    # Reasoning off: tool calls require it in Chat Completions, and with it on
+    # replies took ~40s. The prompts were written for a non-reasoning model.
+    kwargs.setdefault("reasoning_effort", "none")
     if not _temperature_supported:
         kwargs.pop("temperature", None)
     try:
@@ -790,6 +790,9 @@ RULE C4 — NEVER ASK THE SAME QUESTION TWICE — ACCUMULATE STATE:
     (customer_name, items[], amounts already resolved). READ them and CARRY THEM FORWARD
     ONLY while that transaction is still incomplete (you asked a question and this message
     answers it). Once a transaction was completed, it is closed — never reuse its data.
+  • If the current message does NOT answer your pending question but starts a different
+    transaction (new customer name, new amount/items, or a different type), DROP the
+    pending transaction and handle only the new message.
     If history shows transactions[0].customer_name = "Rakesh", do NOT ask for the name again.
     If history shows items already collected, merge new items IN — don't replace them.
 
