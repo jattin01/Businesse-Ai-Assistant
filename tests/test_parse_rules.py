@@ -46,7 +46,7 @@ def test_regex_fast_path(message, kind, name, amount):
 
 
 @pytest.mark.parametrize("message", [
-    "Pappu ka baaki batao aur Farhan ne 1000 diye",   # two intents
+    "Raju ne 500 diye aur Sunita ko 2 kg cheeni udhaar di",  # one part needs the AI
     "Raju ko polythene 200 ki di",                     # sale, not expense
     "Sunita se 1200 ka maal liya",
 ])
