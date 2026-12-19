@@ -50,3 +50,6 @@ credentials.json
 
 # Docker compose (contains server passwords — manage on server directly)
 docker-compose.yml
+
+# Eval data: real customer messages and reports
+eval/data/
