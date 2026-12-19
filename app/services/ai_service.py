@@ -1515,6 +1515,43 @@ async def _regen_without_devanagari(messages: list[dict], raw: str) -> dict | No
 
 # ── Product name substitution guard ──────────────────────────────────────────
 
+def _apply_found_catalog_names(parsed: dict, catalog_results: list[dict]) -> dict:
+    """
+    Step 2 found a safe match (≥ 0.80, only identity / small-typo matches get
+    there) but the AI still wrote the user's spelling as not_found / ambiguous,
+    e.g. "brwon rice". Use the catalog product and its price instead.
+    """
+    found: dict[str, dict] = {}
+    for r in catalog_results:
+        matches = r["catalog_matches"].get("matches") or []
+        if r["catalog_matches"].get("top_match_confidence", 0.0) >= 0.80 and matches:
+            name = (r["extracted"].get("product") or "").lower().strip()
+            if name:
+                found[name] = matches[0]
+    if not found:
+        return parsed
+
+    for tx in parsed.get("transactions") or []:
+        for item in tx.get("items") or []:
+            if item.get("price_source") not in ("not_found", "ambiguous"):
+                continue
+            best = found.get((item.get("name") or "").lower().strip())
+            if best is None:
+                continue
+            price = best.get("last_sale_price") or best.get("last_purchase_price")
+            qty = item.get("quantity")
+            _logger.info("catalog match: '%s' → '%s'", item.get("name"), best["product_name"])
+            item["name"] = best["product_name"]
+            item["price_source"] = "inventory"
+            item["rate_per_unit"] = float(price) if price else None
+            try:
+                item["subtotal"] = round(float(price) * float(qty), 2) if price and qty else 0
+            except (TypeError, ValueError):
+                item["subtotal"] = 0
+            item["unit"] = item.get("unit") or best.get("unit")
+    return parsed
+
+
 def _fix_substituted_product_names(parsed: dict, catalog_results: list[dict]) -> dict:
     """
     Detect and reverse product name substitutions in the AI response.
@@ -1768,6 +1805,7 @@ async def parse_message(
                 # ── Product name substitution guard ───────────────────────────
                 if catalog_results:
                     parsed = _fix_substituted_product_names(parsed, catalog_results)
+                    parsed = _apply_found_catalog_names(parsed, catalog_results)
 
                 # ── Bug 1 post-processing: Devanagari scan ────────────────────
                 if _any_devanagari(parsed):
@@ -1779,6 +1817,7 @@ async def parse_message(
                         _logger.debug("Regeneration succeeded — Devanagari removed")
                         if catalog_results:
                             regen = _fix_substituted_product_names(regen, catalog_results)
+                            regen = _apply_found_catalog_names(regen, catalog_results)
                         return regen
                     # Regeneration still had Devanagari or failed — strip characters
                     _logger.warning(
@@ -1787,6 +1826,7 @@ async def parse_message(
                     stripped = _strip_devanagari_from_parsed(regen if regen is not None else parsed)
                     if catalog_results:
                         stripped = _fix_substituted_product_names(stripped, catalog_results)
+                        stripped = _apply_found_catalog_names(stripped, catalog_results)
                     return stripped
 
                 return parsed

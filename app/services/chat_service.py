@@ -367,9 +367,9 @@ async def _validate_sale_items(
       status       — 'found' | 'ambiguous' | 'not_found'
       catalog_data — dict from find_product_catalog_matches (empty {} for fast-path cases)
 
-    Fast-path: if the AI already marked price_source as 'not_found' or 'ambiguous',
-    trust that sentinel and skip the extra catalog DB call for that item.
-    Otherwise, verify via find_product_catalog_matches (≥ 0.80 threshold).
+    An item the AI marked 'not_found' or 'ambiguous' keeps that status unless
+    the catalog has a safe match. Others are checked via find_product_catalog_matches
+    (≥ 0.80 threshold).
     """
     results: list[tuple[dict, str, dict]] = []
     for item in items:
@@ -379,12 +379,15 @@ async def _validate_sale_items(
 
         price_source = item.get("price_source", "")
 
-        # Fast-path: trust the AI's sentinel set during get_recent_price tool call
-        if price_source == "not_found":
-            results.append((item, "not_found", {}))
-            continue
-        if price_source == "ambiguous":
-            results.append((item, "ambiguous", {}))
+        # The AI's not_found / ambiguous is kept unless the catalog has a safe
+        # identity match (≥ 0.80, e.g. typo "brwon rice" → "brown rice"): then
+        # the item is found, and _apply_db_prices gives it the DB name and rate.
+        if price_source in ("not_found", "ambiguous"):
+            catalog = await inventory_service.find_product_catalog_matches(db, user_id, name)
+            if catalog.get("top_match_confidence", 0.0) >= 0.80:
+                results.append((item, "found", catalog))
+            else:
+                results.append((item, price_source, {}))
             continue
 
         # Authoritative catalog check for all other cases (including price_source "inventory"
