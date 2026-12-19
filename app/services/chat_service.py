@@ -43,6 +43,48 @@ _HISTORY_LIMIT = 12
 # Older turns are a different conversation: feeding them to the AI makes it
 # reuse stale customer names in new transactions.
 _HISTORY_WINDOW = timedelta(minutes=30)
+# How the shopkeeper described the payment: a number ("1250 diya") must be kept
+# as said; only "pura paisa diya" means "whatever the DB total comes to".
+_PAID_AMOUNT_RE = re.compile(
+    r"(?:rs\.?|₹)?\s*\d+(?:\.\d+)?\s*(?:rs\.?|₹|rupa?y[ae]?|rupees?)?\s*"
+    r"(?:diy[ae]|di\b|de\s+(?:diy[ae]|di|gaya|gayi)|mil[ae]|jama|paid|cash|online|bhej)",
+    re.IGNORECASE,
+)
+_PAID_PREFIX_RE = re.compile(r"\b(?:paid|received|mila|mile)\s+(?:rs\.?|₹)?\s*\d+", re.IGNORECASE)
+_PAID_FULL_RE = re.compile(
+    r"\b(?:pura|poora|pure|poore|full|saara|sara|saare|sab|paid\s+in\s+full)\b"
+    r"|\bpais[ae]\s+(?:de\s+(?:diy[ae]|gaya|gayi)|mil\s+gay[ae])"
+    r"|\bpaid\b|\bcash\b",
+    re.IGNORECASE,
+)
+
+
+def _paid_statement(text: str) -> str | None:
+    """'amount' when a paid amount is given as a number, 'full' for "pura paisa
+    diya" style, None when the message says nothing about payment."""
+    if _PAID_AMOUNT_RE.search(text) or _PAID_PREFIX_RE.search(text):
+        return "amount"
+    if _PAID_FULL_RE.search(text):
+        return "full"
+    return None
+
+
+def _annotate_paid_statement(
+    parsed: dict, raw_message: str, pending_clarification: dict | None,
+) -> None:
+    """Mark sale transactions with paid_stated, carried over from the pending
+    transaction when this message says nothing about payment."""
+    stated = _paid_statement(raw_message)
+    if stated is None and pending_clarification:
+        prev = (pending_clarification.get("full_ai_response") or {}).get("transactions") or []
+        stated = next((t.get("paid_stated") for t in prev if t.get("paid_stated")), None)
+    if stated is None:
+        return
+    for tx in parsed.get("transactions") or []:
+        if tx.get("type") == "sale" and tx.get("amount_paid") is not None:
+            tx.setdefault("paid_stated", stated)
+
+
 def _quantity_question(names: list[str], parsed: dict) -> str:
     """Ask for missing quantities — and, when the payment is unknown too, for the
     amount in the same message, so the shopkeeper answers once instead of twice."""
@@ -462,8 +504,12 @@ def _build_order_summary(tx: dict) -> str:
             lines.append(f"  {name}: {qty} {unit} (rate pending)")
 
     lines.append(f"Total: Rs{total:.0f}")
+    lines.append(f"Mila: Rs{paid:.0f}")
     if pending > 0:
         lines.append(f"Baaki: Rs{pending:.0f}")
+    extra = float(tx.get("extra_paid") or 0)
+    if extra > 0:
+        lines.append(f"Rs{extra:.0f} zyada mile — confirm par purane udhaar mein jama honge")
     lines.append("Confirm karo?")
     return "\n".join(lines)
 
@@ -565,9 +611,18 @@ def _apply_db_prices(
     original_total = float(tx.get("total_amount") or 0)
     original_paid = float(tx.get("amount_paid") or 0)
 
-    # If user indicated full payment (paid ≥ AI-calculated total), lock to fresh total
-    amount_paid = fresh_total if original_paid >= original_total and original_total > 0 else min(original_paid, fresh_total)
+    stated = tx.get("paid_stated")
+    if stated == "full":
+        # "pura paisa diya": paid whatever the DB-priced total is
+        amount_paid = fresh_total
+    elif stated == "amount":
+        # "1250 diya": keep what the shopkeeper said, even above the total
+        amount_paid = original_paid
+    else:
+        # Unknown wording: if paid ≥ AI-calculated total, lock to fresh total
+        amount_paid = fresh_total if original_paid >= original_total and original_total > 0 else min(original_paid, fresh_total)
     pending = max(round(fresh_total - amount_paid, 2), 0.0)
+    extra = max(round(amount_paid - fresh_total, 2), 0.0)
 
     return {
         **tx,
@@ -576,6 +631,7 @@ def _apply_db_prices(
         "calculated_total": fresh_total,
         "amount_paid": amount_paid,
         "pending_amount": pending if pending > 0 else None,
+        "extra_paid": extra if extra > 0 else None,
         "is_credit": pending > 0,
         "total_matches": True,
     }
@@ -1015,6 +1071,9 @@ async def handle_message(
         prefetched_products=products_task,
     )
 
+    if parsed is not None:
+        _annotate_paid_statement(parsed, raw_message, pending_clarification)
+
     if parsed is None:
         reply = "Samajh nahi aaya, thoda clear likhiye"
         await _log(db, user_id, raw_message, None, reply)
@@ -1310,6 +1369,20 @@ async def confirm_customer(
             db, user_id, customer, amount, pending_amount, is_credit, raw_items, note
         )
         msg = _sale_reply(customer.name, amount, pending_amount, is_credit)
+        # Paid more than this sale's total: the rest goes against old udhaar.
+        try:
+            extra = Decimal(str(tx.get("extra_paid") or 0))
+        except Exception:
+            extra = Decimal("0")
+        if extra > 0:
+            old_pending = customer.pending
+            await transaction_service.record_payment(
+                db, user_id, customer, extra, "Sale ke saath zyada mila",
+            )
+            if old_pending > 0:
+                msg += f"\n➕ ₹{extra:,.0f} zyada mile — purane udhaar mein jama"
+            else:
+                msg += f"\n➕ ₹{extra:,.0f} zyada mile (koi purana udhaar nahi tha)"
         confirmed_log = {"transactions": [], "confidence": "high", "clarification_needed": None}
         phone_part = f" ({customer.phone})" if customer.phone else ""
         await _log(db, user_id, f"[Confirmed: {customer.name}{phone_part}]", confirmed_log, msg)
