@@ -55,3 +55,23 @@ Only the keys in `expected` are checked (see `scoring.py`): `ask`, `tx_count`,
 (`[{"name": ..., "quantity": ..., "unit": ...}]`, names may be a list of accepted spellings).
 
 Tag `known-gap` marks cases that fail today on purpose, to track a fix.
+
+## Shopkeeper set (106 cases)
+
+`eval/shopkeeper_cases.jsonl`: messages in many different styles, so failures show
+which style breaks. Every case is tagged; the report groups results by tag.
+
+| Tag | What varies |
+|---|---|
+| name-first, product-first, telegraphic, filler | word order and length ("ravi 2kg cheeni udhar", "haan bhai woh Ramesh aaya tha…") |
+| cash, credit, partial | how payment is said ("khate mein likh do", "100 diye baaki udhaar") |
+| spoken-numbers, fraction, gram, packet, dozen, litre | quantities ("dhai kilo", "sava kilo", "250 gram") |
+| devanagari, english, typo, honorific | script, language, spelling, "ji / bhai / didi" |
+| payment, upi, expense, purchase, query | the other transaction types |
+| ask, missing-* | incomplete messages that must get a question |
+| noise, follow-up, multi-intent | non-transactions, answers to a question, two things in one message |
+
+    .venv/bin/python -m eval.run_eval --cases eval/shopkeeper_cases.jsonl --user-id 10 --verbose 2>&1 | grep -v sqlalchemy | tail -150
+
+User 10's catalog is rice; products like cheeni / atta are not in it, which is
+fine here: the parse is scored, not the inventory check.
