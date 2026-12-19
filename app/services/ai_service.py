@@ -698,7 +698,20 @@ def _try_regex(clean: str) -> dict | None:
     # Guard: two clauses ("Pappu ka baaki batao aur Farhan ne 1000 diye") →
     # the patterns below would keep only one of them, so the AI must handle it.
     if re.search(r"\b(?:aur|or|and|phir|fir)\b|[,;\n]", text):
-        return None
+        parts = [
+            part.strip() for part in
+            re.split(r"\s+(?:aur|or|and|phir|fir)\s+|\s*[,;\n]\s*", clean, flags=re.IGNORECASE)
+            if part.strip()
+        ]
+        if len(parts) < 2 or any(re.search(r"\b(?:aur|or|and|phir|fir)\b", p, re.I) for p in parts):
+            return None
+        combined: list[dict] = []
+        for part in parts:
+            sub = _try_regex(part)
+            if sub is None:
+                return None
+            combined.extend(sub["transactions"])
+        return _wrap(combined)
 
     # ── Query ────────────────────────────────────────────────────────────────
     # "Raju ka kitna baaki hai" / "Raju ka hisaab" / "Raju ka balance"
@@ -752,7 +765,11 @@ def _try_regex(clean: str) -> dict | None:
             m = re.fullmatch(pattern + r"(?:\s+(?:hai|hain|h|aaj))?\s*[.!]?", text)
             if m:
                 return _wrap([_payment_tx(_title(m.group(1)), float(m.group(2)))])
-        m = re.fullmatch(rf"(?:received|got)\s+{_AMT}{_rs}from\s+{_NAME}\s*[.!]?", text)
+        m = re.fullmatch(
+            rf"(?:received|got)\s+{_AMT}{_rs}from\s+{_NAME}"
+            rf"(?:\s+(?:via|by|through|on|in)\s+(?:{_upi}|cash|bank))?(?:\s+{_upi})?\s*[.!]?",
+            text,
+        )
         if m:
             return _wrap([_payment_tx(_title(m.group(2)), float(m.group(1)))])
 
@@ -793,6 +810,7 @@ Return ONLY valid JSON. No explanation, no markdown, no extra text outside JSON.
 TRANSACTION TYPES
 ══════════════════════════════════════════════
 sale      → customer ko maal diya, becha, supply kiya, de diya (goods givens to customer)
+            "[Customer] ne ... kharida / liya" = the CUSTOMER bought → sale, not purchase
 payment   → customer ne paisa diya, payment ki, clear kiya, wapas kiya (customer paid shopkeeper)
 purchase  → shopkeeper ne stock/maal kharida, supplier se liya/mangaya
 expense   → rent, bijli, labour, transport, petrol, maintenance, salary — shopkeeper ka kharch
@@ -821,7 +839,11 @@ KEY SIGNAL: Shopkeeper himself spending/paying → expense/purchase (no customer
 ══════════════════════════════════════════════
 HINGLISH VOCABULARY
 ══════════════════════════════════════════════
-CREDIT/UDHAAR : baaki, baki, udhar, udhaar, credit, baad mein dega, abhi nahi diya
+CREDIT/UDHAAR : baaki, baki, udhar, udhaar, credit, baad mein dega, abhi nahi diya,
+                khata, khate mein (likh do), hisaab mein jod do → amount_paid 0, is_credit true
+ITEMS + JAMA  : "Babloo 10 kg miniket, 500 jama kiya, bacha khate me" = ONE sale with
+                the items, amount_paid 500, is_credit true (NOT a separate payment)
+BARE COUNT    : "1 sabun", "3 maggi" → quantity 1 / 3, unit "piece"
 PARTIAL       : "X hi diya" / "sirf X diya" = paid X only | "X baki h" = X still pending
 ADVANCE       : advance diya, pehle diya, booking amount, advance payment
 FULL PAYMENT  : pura diya, full payment, saara diya, poora, clear kar diya
@@ -1805,7 +1827,88 @@ def _fix_substituted_product_names(parsed: dict, catalog_results: list[dict]) ->
 
 # ── Main entry point ──────────────────────────────────────────────────────────
 
-async def parse_message(
+# ── Rules that need the user's own words ──────────────────────────────────────
+
+_KHATA_RE = re.compile(
+    r"\bkhat[ae]\b|\bhisaa?b\s+(?:me|mein|mai|mei|main)\b|\blikh\s+(?:do|lo|dena|diya|dijiye)\b",
+    re.IGNORECASE,
+)
+_PAYMENT_ONLY_Q_RE = re.compile(r"\b(?:paisa|paise|amount|payment)\b", re.IGNORECASE)
+_NOT_PAYMENT_Q_RE = re.compile(
+    r"\b(?:maal|saman|samaan|product|kaunsa|quantity|kitni\s+di|kitna\s+diya\s+maal|naam)\b",
+    re.IGNORECASE,
+)
+_QTY_UNIT = (r"kg|kgs|kilo|gram|gm|g|litre|liter|ltr|l|ml|packet|packets|pkt|dozen|"
+             r"piece|pieces|pcs|pc|bori|nag|box|bottle|botal")
+_SELF_BUYER_RE = re.compile(r"^\s*(?:main|mai|maine|mene|humne|hamne|hum|we|i)\b", re.IGNORECASE)
+_SUPPLIER_RE = re.compile(
+    r"\b(?:supplier|wholesale|wholesaler|mandi|dealer|distributor|company|agency|stock|godown)\b",
+    re.IGNORECASE,
+)
+_CUSTOMER_BOUGHT_RE = re.compile(
+    r"^\s*([A-Za-z]+(?:\s+(?:bhai|bhaiya|ji|didi|aunty|uncle|sahab|saab))?)\s+ne\b.*\bkharid",
+    re.IGNORECASE,
+)
+
+
+def _apply_message_rules(parsed: dict | None, clean: str) -> dict | None:
+    """
+    Deterministic fixes from the shopkeeper's own words:
+      • "khate mein / khata / hisaab mein jod do / likh do" on a sale = credit:
+        nothing said paid → amount_paid 0; a payment-only question is dropped.
+      • An item the model left without quantity ("1 sabun", "250 gram chai patti")
+        gets the number written right before its name.
+      • "Farhan bhai ne 10 kg ... kharida" is a customer buying (sale), not the
+        shopkeeper's purchase, unless a supplier/stock word is present.
+    """
+    if not parsed:
+        return parsed
+    txs = parsed.get("transactions") or []
+    khata = bool(_KHATA_RE.search(clean))
+    bought = _CUSTOMER_BOUGHT_RE.search(clean)
+    for tx in txs:
+        if (tx.get("type") == "purchase" and bought and not _SELF_BUYER_RE.search(clean)
+                and not _SUPPLIER_RE.search(clean)):
+            tx["type"] = "sale"
+            tx["customer_name"] = tx.get("customer_name") or _title(bought.group(1))
+        if tx.get("type") != "sale":
+            continue
+        for item in tx.get("items") or []:
+            name = (item.get("name") or "").strip()
+            if item.get("quantity") not in (None, 0) or not name:
+                continue
+            m = re.search(
+                rf"(\d+(?:\.\d+)?)\s*({_QTY_UNIT})?\s+(?:ka\s+|ki\s+|ke\s+)?{re.escape(name)}\b",
+                clean, re.IGNORECASE,
+            )
+            if m:
+                item["quantity"] = float(m.group(1)) if "." in m.group(1) else int(m.group(1))
+                if m.group(2):
+                    item["unit"] = m.group(2).lower()
+                elif not item.get("unit"):
+                    item["unit"] = "piece"
+        if khata:
+            tx["is_credit"] = True
+            if tx.get("amount_paid") is None:
+                tx["amount_paid"] = 0
+            question = parsed.get("clarification_needed") or ""
+            if (question and _PAYMENT_ONLY_Q_RE.search(question)
+                    and not _NOT_PAYMENT_Q_RE.search(question)):
+                parsed["clarification_needed"] = None
+    return parsed
+
+
+async def parse_message(message: str, *args, **kwargs) -> dict | None:
+    """parse_message_raw plus the deterministic rules from the user's own words."""
+    parsed = await _parse_message_raw(message, *args, **kwargs)
+    try:
+        return _apply_message_rules(parsed, _preprocess(message))
+    except Exception as exc:  # a rule must never lose a parse
+        _logger.warning("message rules failed: %s", exc)
+        return parsed
+
+
+async def _parse_message_raw(
     message: str,
     history: list[dict[str, str]] | None = None,
     pending_clarification: dict[str, str] | None = None,

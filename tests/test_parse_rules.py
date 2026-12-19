@@ -4,6 +4,7 @@ from __future__ import annotations
 import pytest
 
 from app.services.ai_service import (
+    _apply_message_rules,
     _drop_known_customer_question,
     _preprocess,
     _try_regex,
@@ -37,6 +38,7 @@ def test_preprocess_resolves_hindi_fractions_and_numbers(spoken, expected):
     ("How much does Seema owe me?", "query", "Seema", None),
     ("chai nashta 80", "expense", None, 80),
     ("internet recharge 499 kiya", "expense", None, 499),
+    ("received 250 from ravi via upi", "payment", "Ravi", 250),
 ])
 def test_regex_fast_path(message, kind, name, amount):
     tx = _try_regex(_preprocess(message))["transactions"][0]
@@ -68,3 +70,53 @@ def test_customer_question_dropped_when_name_known():
 def test_needed_questions_are_kept(tx, question):
     parsed = {"transactions": [tx], "clarification_needed": question}
     assert _drop_known_customer_question(parsed)["clarification_needed"] == question
+
+
+def test_fast_path_splits_two_simple_intents():
+    txs = _try_regex(_preprocess("Pappu ka baaki batao aur Farhan ne 1000 diye"))["transactions"]
+    assert [(t["type"], t["customer_name"]) for t in txs] == [("query", "Pappu"), ("payment", "Farhan")]
+
+
+def _sale(**fields):
+    tx = {"type": "sale", "customer_name": "Neha", "amount_paid": None, "is_credit": False, "items": []}
+    tx.update(fields)
+    return {"transactions": [tx], "clarification_needed": "Kitna paisa diya? Amount batao"}
+
+
+def test_khata_words_mean_credit():
+    out = _apply_message_rules(
+        _sale(items=[{"name": "aata", "quantity": 5, "unit": "kg"}]),
+        _preprocess("Neha ko 5 kg aata, hisaab mein jod do"),
+    )
+    tx = out["transactions"][0]
+    assert (tx["amount_paid"], tx["is_credit"], out["clarification_needed"]) == (0, True, None)
+
+
+def test_khata_keeps_stated_part_payment():
+    out = _apply_message_rules(
+        _sale(amount_paid=500, items=[{"name": "miniket", "quantity": 10, "unit": "kg"}]),
+        _preprocess("Babloo 10 kg miniket, 500 jama kiya, bacha hua khate me"),
+    )
+    assert (out["transactions"][0]["amount_paid"], out["transactions"][0]["is_credit"]) == (500, True)
+
+
+@pytest.mark.parametrize("message, name, quantity, unit", [
+    ("Harish - 2 packet maggi, 1 dozen ande, 1 sabun - cash", "sabun", 1, "piece"),
+    ("Asha ne liya 1 kg namak, 250 gram chai patti, paisa de diya", "chai patti", 250, "gram"),
+])
+def test_missing_quantity_taken_from_message(message, name, quantity, unit):
+    out = _apply_message_rules(_sale(items=[{"name": name, "quantity": None, "unit": None}]),
+                               _preprocess(message))
+    item = out["transactions"][0]["items"][0]
+    assert (item["quantity"], item["unit"]) == (quantity, unit)
+
+
+@pytest.mark.parametrize("message, kind", [
+    ("Farhan bhai ne 10 kg sona masoori kharida aur poora payment kiya", "sale"),
+    ("Maine supplier se 50 kg chawal kharida", "purchase"),
+    ("Ramesh ne mandi se 20 kg aloo kharida", "purchase"),
+])
+def test_customer_ne_kharida_is_a_sale(message, kind):
+    parsed = {"transactions": [{"type": "purchase", "customer_name": None, "items": []}],
+              "clarification_needed": None}
+    assert _apply_message_rules(parsed, _preprocess(message))["transactions"][0]["type"] == kind
