@@ -102,10 +102,42 @@ def _identity_match_score(query: str, candidate: str) -> float:
             continue
         if any(ch.isdigit() for ch in q_word) or any(ch.isdigit() for ch in c_word):
             return 0.0
+        if _is_small_typo(q_word, c_word):
+            sims.append(0.95)
+            continue
         sims.append(_char_sim(q_word, c_word))
 
     avg = sum(sims) / len(sims)
     return 0.93 if sims and min(sims) >= 0.80 and avg >= 0.92 else 0.0
+
+
+def _edit_distance(a: str, b: str) -> int:
+    """Edits needed to turn a into b; swapping two neighbouring letters counts as one."""
+    d = [[0] * (len(b) + 1) for _ in range(len(a) + 1)]
+    for i in range(len(a) + 1):
+        d[i][0] = i
+    for j in range(len(b) + 1):
+        d[0][j] = j
+    for i in range(1, len(a) + 1):
+        for j in range(1, len(b) + 1):
+            cost = a[i - 1] != b[j - 1]
+            d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                d[i][j] = min(d[i][j], d[i - 2][j - 2] + 1)
+    return d[-1][-1]
+
+
+def _is_small_typo(a: str, b: str) -> bool:
+    """One wrong letter in a word of 5+ letters, two in 9+ ("masmati" ↔ "basmati").
+
+    Short words are excluded: "atta"/"atte" or "dal"/"daal" style pairs are too
+    likely to be different products or are handled elsewhere.
+    """
+    shortest = min(len(a), len(b))
+    if shortest < 5 or not (a.isalpha() and b.isalpha()):
+        return False
+    allowed = 2 if shortest >= 9 else 1
+    return _edit_distance(a, b) <= allowed
 
 
 def _match_score(query: str, candidate: str) -> float:
@@ -186,7 +218,12 @@ def _identity_matches(query: str, items: list[Inventory]) -> list[tuple[Inventor
         key=lambda pair: pair[1],
         reverse=True,
     )
-    return [(item, score) for item, score in scored if score > 0.0]
+    matches = [(item, score) for item, score in scored if score > 0.0]
+    # A typo-level match is only safe when it is the only one: if two products are
+    # both one typo away, let the caller treat the name as ambiguous.
+    if len(matches) > 1 and matches[0][1] < 1.0:
+        return []
+    return matches
 
 
 def _fuzzy_item_matches(

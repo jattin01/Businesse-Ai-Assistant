@@ -76,6 +76,36 @@ def test_identity_match_score_is_strict_for_variant_skus() -> None:
     assert inventory_service._identity_match_score("delhi pasand delhi", "delhi pasand aabha") == 0.0
 
 
+def test_identity_match_score_accepts_single_letter_typos() -> None:
+    assert inventory_service._identity_match_score("masmati rice", "basmati rice") > 0.0
+    assert inventory_service._identity_match_score("kali mooch rice", "kali moch rice") > 0.0
+    assert inventory_service._identity_match_score("brwon rice", "brown rice") > 0.0  # swapped letters
+    # Short words and different products stay unmatched.
+    assert inventory_service._identity_match_score("atte", "atta") == 0.0
+    assert inventory_service._identity_match_score("black rice", "brown rice") == 0.0
+    assert inventory_service._identity_match_score("kali moong rice", "kali mooch rice") == 0.0
+
+
+@pytest.mark.asyncio
+async def test_find_product_catalog_matches_resolves_unique_typo() -> None:
+    db = _FakeSession(_ScalarResult([_inventory("basmati rice", sale_price="90"), _inventory("brown rice")]))
+
+    result = await inventory_service.find_product_catalog_matches(db, 1, "masmati rice")
+
+    assert result["product_not_found"] is False
+    assert result["needs_clarification"] is False
+    assert result["matches"][0]["product_name"] == "basmati rice"
+
+
+@pytest.mark.asyncio
+async def test_find_product_catalog_matches_keeps_two_typo_candidates_ambiguous() -> None:
+    db = _FakeSession(_ScalarResult([_inventory("basmati rice"), _inventory("masmeti rice")]))
+
+    result = await inventory_service.find_product_catalog_matches(db, 1, "masmati rice")
+
+    assert result["top_match_confidence"] < 0.80
+
+
 @pytest.mark.asyncio
 async def test_find_product_catalog_matches_marks_variant_as_ambiguous() -> None:
     db = _FakeSession(_ScalarResult([_inventory("basmati rice")]))
