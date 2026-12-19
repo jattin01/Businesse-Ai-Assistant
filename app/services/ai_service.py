@@ -17,7 +17,7 @@ from app.services.ai_tools import TOOLS, execute_tool, _normalize_product_name
 _logger = logging.getLogger(__name__)
 _client = AsyncOpenAI(api_key=settings.openai_api_key)
 
-_MODEL = "gpt-6-luna"
+_MODEL = "gpt-4o-mini"
 
 # Newer models reject `max_tokens` (need `max_completion_tokens`) and some
 # accept only the default temperature. Once a model rejects temperature we
@@ -32,7 +32,9 @@ async def _chat(**kwargs: Any):
         kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
     # Reasoning off: tool calls require it in Chat Completions, and with it on
     # replies took ~40s. The prompts were written for a non-reasoning model.
-    kwargs.setdefault("reasoning_effort", "none")
+    # gpt-4o / gpt-4.1 models have no reasoning and reject the parameter.
+    if not _MODEL.startswith(("gpt-4o", "gpt-4.1")):
+        kwargs.setdefault("reasoning_effort", "none")
     if not _temperature_supported:
         kwargs.pop("temperature", None)
     try:
