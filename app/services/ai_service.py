@@ -17,7 +17,7 @@ from app.services.ai_tools import TOOLS, execute_tool, _normalize_product_name
 _logger = logging.getLogger(__name__)
 _client = AsyncOpenAI(api_key=settings.openai_api_key)
 
-_MODEL = "gpt-4o-mini"
+_MODEL = "gpt-6-luna"
 
 # ── Bug 1: Devanagari post-processing ────────────────────────────────────────
 
