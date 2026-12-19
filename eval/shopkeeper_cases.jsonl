@@ -92,7 +92,7 @@
 {"id": "ask-06", "message": "Pappu ko 3 kg aata diya", "expected": {"ask": true, "customer_name": "Pappu", "items": [{"name": ["atta", "aata", "gehun atta", "gehu atta"], "quantity": 3, "unit": "kg"}]}, "tags": ["ask", "missing-payment"]}
 {"id": "ask-07", "message": "Mohan ko maal diya", "expected": {"ask": true, "customer_name": "Mohan"}, "tags": ["ask", "missing-product"]}
 {"id": "ask-08", "message": "payment aaya 700", "expected": {"ask": true}, "tags": ["ask", "missing-name"]}
-{"id": "n-01", "message": "hello", "expected": {"ask": true, "customer_name": null}, "tags": ["noise"]}
+{"id": "n-01", "message": "hello", "expected": {"tx_count": 0, "customer_name": null}, "tags": ["noise"], "note": "the app answers greetings in chat_service before the parser; the parser must just not invent a transaction"}
 {"id": "n-02", "message": "...", "expected": {"ask": true, "customer_name": null}, "tags": ["noise"]}
 {"id": "n-03", "message": "[music]", "expected": {"ask": true, "customer_name": null}, "tags": ["noise"]}
 {"id": "n-04", "message": "ok", "expected": {"ask": true, "customer_name": null}, "tags": ["noise"]}

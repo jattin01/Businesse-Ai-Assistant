@@ -325,8 +325,10 @@ async def get_customer_balance(db: AsyncSession, user_id: int, customer_name: st
 
     matches = [c for c in all_customers if _fuzzy_match(customer_name, c.name)]
     if not matches:
-        return {"found": False, "customer_name": customer_name,
-                "message": f"'{customer_name}' customer nahi mila"}
+        return {"found": False, "new_customer": True, "customer_name": customer_name,
+                "pending": 0.0,
+                "message": (f"'{customer_name}' naya customer hai (koi purana hisaab nahi). "
+                            "customer_name wahi rakho; naam ya mobile mat poochho.")}
 
     customer = matches[0]
     return {

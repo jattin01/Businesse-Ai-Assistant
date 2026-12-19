@@ -259,7 +259,7 @@ def prefetch_products(message: str) -> "asyncio.Task[list[dict]] | None":
     same as calling it inside parse_message: it just arrives sooner."""
     if not _ITEM_UNITS.search(_preprocess(message)):
         return None
-    return asyncio.create_task(extract_products_from_text(message))
+    return asyncio.create_task(extract_products_from_text(_resolve_fractions(message)))
 
 
 def _parsed_result(raw: str) -> dict | None:
@@ -695,6 +695,11 @@ def _try_regex(clean: str) -> dict | None:
 
     text = clean.lower()
 
+    # Guard: two clauses ("Pappu ka baaki batao aur Farhan ne 1000 diye") →
+    # the patterns below would keep only one of them, so the AI must handle it.
+    if re.search(r"\b(?:aur|or|and|phir|fir)\b|[,;\n]", text):
+        return None
+
     # ── Query ────────────────────────────────────────────────────────────────
     # "Raju ka kitna baaki hai" / "Raju ka hisaab" / "Raju ka balance"
     m = re.search(
@@ -706,6 +711,14 @@ def _try_regex(clean: str) -> dict | None:
 
     # "kitna baaki hai Raju"
     m = re.search(rf"kitna\s+(?:baaki|udhar)\s+(?:hai\s+)?{_NAME}", text)
+    if m:
+        return _wrap([_query_tx(_title(m.group(1)))])
+
+    # "Pappu pe kitna udhaar hai?" / "how much does Seema owe me"
+    m = re.fullmatch(
+        rf"{_NAME}\s+(?:pe|par|pr)\s+kitna\s+(?:udhaa?r|baa?ki)(?:\s+(?:hai|h|he|bacha))?\s*\??",
+        text,
+    ) or re.fullmatch(rf"how\s+much\s+(?:does|do)\s+{_NAME}\s+owe(?:\s+me)?\s*\??", text)
     if m:
         return _wrap([_query_tx(_title(m.group(1)))])
 
@@ -723,11 +736,34 @@ def _try_regex(clean: str) -> dict | None:
             amount = float(m.group(2))
             return _wrap([_payment_tx(name, amount)])
 
+        # Whole-message payment forms (anchored so a filler word is never read
+        # as part of the name):
+        #   "Sunita se 1200 mile" / "Pappu ka 300 jama karo" /
+        #   "Gurpreet 1500 de gaya" / "Farhan ne 2000 GPay kiye" /
+        #   "Received 1000 from Prakash"
+        _rs = r"\s*(?:rupaye?|rupay|rupees?|rs)?\s*"
+        _upi = r"(?:gpay|g\s*pay|paytm|phonepe|phone\s*pe|upi|online)"
+        for pattern in (
+            rf"{_NAME}\s+se\s+{_AMT}{_rs}(?:mile|mila|aaye|aaya|aa\s+gaye|jama\s+(?:hue|hua|huye))",
+            rf"{_NAME}\s+(?:ka|ke|ki)\s+{_AMT}{_rs}jama\s+(?:karo|kar\s+do|kardo|kiya|kiye|hua|hue)",
+            rf"{_NAME}\s+{_AMT}{_rs}(?:de\s+(?:gaya|gayi|gaye|gya|diya|diye)|jama\s+(?:kiya|kiye|kar\s+gaya))",
+            rf"{_NAME}\s+ne\s+{_AMT}{_rs}{_upi}\s*(?:kiye|kiya|kie|bheje|bheja|diye|diya)",
+        ):
+            m = re.fullmatch(pattern + r"(?:\s+(?:hai|hain|h|aaj))?\s*[.!]?", text)
+            if m:
+                return _wrap([_payment_tx(_title(m.group(1)), float(m.group(2)))])
+        m = re.fullmatch(rf"(?:received|got)\s+{_AMT}{_rs}from\s+{_NAME}\s*[.!]?", text)
+        if m:
+            return _wrap([_payment_tx(_title(m.group(2)), float(m.group(1)))])
+
     # ── Expense ──────────────────────────────────────────────────────────────
     # "rent 2000 diya" / "bijli 500" / "transport 300 ka bill"
-    m = re.search(
+    # Guard: "Raju ko polythene 200 ki di" is a sale to Raju, not an expense.
+    m = None if re.search(r"\b(?:ko|ne)\b", text) else re.search(
         rf"\b(rent|bijli|transport|labour|labor|petrol|diesel|"
-        rf"maintenance|salary|mazdoori|kiraya)\b[^\d]*{_AMT}",
+        rf"maintenance|salary|mazdoori|kiraya|nashta|chai[\s-]+(?:nashta|paani|pani)|"
+        rf"recharge|internet|wifi|polythene|polithin|thaili|thaile|safai|"
+        rf"phone\s+bill|gas\s+cylinder)\b[^\d]*{_AMT}",
         text,
     )
     if m:
@@ -777,6 +813,7 @@ SHOP EXPENSE (customer_name must be null):
   • Labour, mazdoori, worker payment → type: "expense"
   • Transport, petrol, diesel → type: "expense"
   • Maintenance, repair, salary → type: "expense"
+  • Chai-nashta, mobile/internet recharge, polythene/thaili, safai, phone bill → "expense"
 
 KEY SIGNAL: Shopkeeper himself spending/paying → expense/purchase (no customer).
             Customer buying or paying the shopkeeper → sale/payment (customer required).
@@ -827,15 +864,23 @@ RULE C4 — NEVER ASK THE SAME QUESTION TWICE — ACCUMULATE STATE:
   • If your pending question asked which product an item meant ("'X' — kya aapka matlab
     A ya B hai?"), REPLACE that item's name with the product the user names. Do not keep
     the old name as a separate item.
+  • "aur usne 300 bhi diye" / "usne 500 aur diye" after a COMPLETED sale (no pending
+    question) is a NEW payment: return ONLY {type "payment", customer_name from that
+    sale, amount_paid 300}. Never edit the closed sale's amount_paid.
   • If the current message does NOT answer your pending question but starts a different
     transaction (new customer name, new amount/items, or a different type), DROP the
     pending transaction and handle only the new message.
     If history shows transactions[0].customer_name = "Rakesh", do NOT ask for the name again.
     If history shows items already collected, merge new items IN — don't replace them.
 
-RULE C5 — MULTIPLE CUSTOMERS WITH SAME NAME:
-  • Set clarification_needed: "Kaunse [Name]? Mobile number bhi batao 🙏"
-  • The system will show matching customer cards for selection.
+RULE C5 — CUSTOMER NAME GIVEN → NEVER ASK ABOUT THE CUSTOMER:
+  • If the message (or the pending transaction) names the customer, put that name in
+    customer_name exactly as said and do NOT ask "naam batao", "Kaunse X?" or for a
+    mobile number — even if get_customer_balance says the customer was not found
+    (that just means a NEW customer) or there may be several people with that name.
+  • The app itself shows matching customer cards on confirm and asks for the mobile
+    number of a new customer there. Your clarification_needed is only for missing
+    payment, product or quantity.
 
 ══════════════════════════════════════════════
 AUTO PRICE FETCHING — CRITICAL
@@ -1043,6 +1088,11 @@ ONE QUESTION PER TURN — save the shopkeeper's time:
   • Udhaar/sale with an amount but no product ("Suresh ko 300 udhaar diye") → ask product
     and quantity together: "Suresh ko Rs300 ka kaunsa maal diya? Product aur quantity batao".
     Do NOT first ask "cash ya maal?" as a separate question.
+  • Whenever you ask a question, STILL return the partial transaction with everything
+    known so far (type, customer_name, amount). e.g. "Mohan ko maal diya" →
+    transactions: [{type "sale", customer_name "Mohan", items []}] plus the question
+    "Mohan ko kaunsa maal diya? Product, quantity aur paisa batao". Never return an
+    empty transactions list just because something is missing.
   • A reply like "2 kg, 50 diye" or "2 kg udhaar" answers BOTH parts: fill quantity and
     amount_paid (udhaar / baad mein → amount_paid 0, is_credit true).
 
@@ -1053,7 +1103,6 @@ ALL text in every field (clarification_needed, note, reply hints) MUST be in Rom
 NEVER use Devanagari characters anywhere — even if the user writes in Devanagari, always reply in Roman script.
 ✅ "Kis customer ko diya? Naam batao"
 ✅ "Kitna paisa diya? Amount batao"
-✅ "Kaunse Raju? Mobile number bhi batao"
 ❌ BAD: "Rate kya tha? Per kg batao" (asks for rate — forbidden)
 ❌ BAD: "कृपया वस्तु का नाम बताइए" (Devanagari — forbidden)
 ❌ BAD: "Please provide the customer name" (pure English — forbidden)
@@ -1270,8 +1319,8 @@ _HINDI_ONES = {
     "panchaanwe":"95","chhiyaanwe":"96","sataanwe":"97","ataanwe":"98","ninyaanwe":"99",
 }
 _HINDI_SCALE = {
-    r"\bsou?\b": "100", r"\bsow\b": "100", r"\bsauw\b": "100",
-    r"\bhazar\b": "1000", r"\bhazaar\b": "1000",
+    r"\bsou?\b": "100", r"\bsow\b": "100", r"\bsauw?\b": "100",
+    r"\bhazar\b": "1000", r"\bhazaar\b": "1000", r"\bhajaa?r\b": "1000",
     r"\blakh\b": "100000", r"\blac\b": "100000",
 }
 
@@ -1292,6 +1341,12 @@ def _resolve_spoken_numbers(text: str) -> str:
         text = re.sub(
             r"\b(\d+)\s+1000\s+(\d+)\s+100\s+(\d+)\b",
             lambda m: str(int(m.group(1))*1000 + int(m.group(2))*100 + int(m.group(3))),
+            text,
+        )
+        # N × 1000 + M × 100  (e.g. "3 1000 5 100" → 3500, teen hazaar paanch sau)
+        text = re.sub(
+            r"\b(\d+)\s+1000\s+(\d+)\s+100\b",
+            lambda m: str(int(m.group(1))*1000 + int(m.group(2))*100),
             text,
         )
         # N × 1000 + implicit 1×100 + R  (e.g. "3 1000 100 50" → 3150)
@@ -1335,10 +1390,50 @@ def _resolve_spoken_numbers(text: str) -> str:
     return text
 
 
+_FRAC_UNIT = r"(?=\s*(?:kilo|kg|kgs|litre|liter|ltr|dozen|packet|pkt|bori|gram|sau|so|100|hazar|hazaar|1000)\b)"
+_FRAC_NUM = r"(\d+(?:\.\d+)?|" + "|".join(sorted(_HINDI_ONES, key=len, reverse=True)) + r")"
+
+
+def _frac_base(token: str) -> float:
+    return float(_HINDI_ONES.get(token.lower(), token))
+
+
+def _fmt_num(value: float) -> str:
+    return f"{value:g}"
+
+
+def _resolve_fractions(text: str) -> str:
+    """Hindi fraction words → numbers, so "sava kilo" is 1.25 and not left to
+    the model's guess ("sava" was read as 0.5).
+      sava N = N+0.25, sade N = N+0.5, paune N = N-0.25,
+      sava/paune before a unit = 1.25 / 0.75, dedh = 1.5, dhai = 2.5,
+      aadha before a unit = 0.5; "dedh sau" → 150.
+    """
+    flags = re.IGNORECASE
+    text = re.sub(rf"\b(?:sava|savaa|sawa|sawaa)\s+{_FRAC_NUM}\b",
+                  lambda m: _fmt_num(_frac_base(m.group(1)) + 0.25), text, flags=flags)
+    text = re.sub(rf"\b(?:sade|saade|sadhe|saadhe)\s+{_FRAC_NUM}\b",
+                  lambda m: _fmt_num(_frac_base(m.group(1)) + 0.5), text, flags=flags)
+    text = re.sub(rf"\b(?:paune|pone)\s+{_FRAC_NUM}\b",
+                  lambda m: _fmt_num(_frac_base(m.group(1)) - 0.25), text, flags=flags)
+    text = re.sub(rf"\b(?:sava|savaa|sawa|sawaa){_FRAC_UNIT}", "1.25", text, flags=flags)
+    text = re.sub(rf"\b(?:paune|pone){_FRAC_UNIT}", "0.75", text, flags=flags)
+    text = re.sub(r"\b(?:dedh|derh|dedhh|deodh)\b", "1.5", text, flags=flags)
+    text = re.sub(r"\b(?:dhai|dhaai|dhaayi|dhayi|adhai|adhaai|dhaee)\b", "2.5", text, flags=flags)
+    text = re.sub(rf"\b(?:aadha|adha|aadhaa|aadhe|adhe|aada){_FRAC_UNIT}", "0.5", text, flags=flags)
+    # "1.5 sau" / "2.5 hazar" → 150 / 2500
+    text = re.sub(r"\b(\d+\.\d+)\s+(?:sau|so|100)\b",
+                  lambda m: _fmt_num(float(m.group(1)) * 100), text, flags=flags)
+    text = re.sub(r"\b(\d+\.\d+)\s+(?:hazar|hazaar|1000)\b",
+                  lambda m: _fmt_num(float(m.group(1)) * 1000), text, flags=flags)
+    return text
+
+
 def _preprocess(message: str) -> str:
     text = message.strip()
     text = re.sub(r"₹\s*", "Rs ", text)
     text = re.sub(r"\b(rs\.?|inr)\s*", "Rs ", text, flags=re.IGNORECASE)
+    text = _resolve_fractions(text)
     # Convert spoken Hindi number words to digits
     for word, digit in sorted(_HINDI_ONES.items(), key=lambda x: -len(x[0])):
         text = re.sub(rf"\b{word}\b", digit, text, flags=re.IGNORECASE)
@@ -1534,6 +1629,51 @@ async def _regen_without_devanagari(messages: list[dict], raw: str) -> dict | No
         return None
 
 
+# ── Needless customer question guard ─────────────────────────────────────────
+
+_CUSTOMER_QUESTION_RE = re.compile(
+    r"\b(?:kaunse|kaun\s+se|kis\s+customer|customer\s+ka\s+naam|kiska|kiske|kisne|"
+    r"naam\s+batao|naam\s+bataiye|naam\s+bata|mobile|number)\b",
+    re.IGNORECASE,
+)
+_OTHER_QUESTION_RE = re.compile(
+    r"\b(?:paisa|paise|amount|kitna|kitne|kitni|product|maal|saman|samaan|kaunsa|"
+    r"quantity|kg|kilo|udhaar|udhar|cash)\b",
+    re.IGNORECASE,
+)
+
+
+def _drop_known_customer_question(parsed: dict) -> dict:
+    """
+    The model sometimes asks "Kaunse Pappu? Mobile number bhi batao" or
+    "Naam batao" although the message named the customer, often because the
+    customer is new. Picking between customers with the same name is done by
+    the app's customer cards on confirm, so a question that only asks about the
+    customer is dropped when every transaction already has what it needs.
+    """
+    question = parsed.get("clarification_needed")
+    txs = parsed.get("transactions") or []
+    if not question or not txs:
+        return parsed
+    if not _CUSTOMER_QUESTION_RE.search(question) or _OTHER_QUESTION_RE.search(question):
+        return parsed
+    for tx in txs:
+        kind = tx.get("type")
+        if kind == "expense":
+            continue
+        if not (tx.get("customer_name") or "").strip():
+            return parsed
+        if kind == "payment" and not tx.get("amount_paid"):
+            return parsed
+        if kind == "sale" and (
+            tx.get("amount_paid") is None or not (tx.get("items") or tx.get("total_amount"))
+        ):
+            return parsed
+    _logger.info("dropped customer question for a named customer: %r", question)
+    parsed["clarification_needed"] = None
+    return parsed
+
+
 # ── Product name substitution guard ──────────────────────────────────────────
 
 async def _apply_found_catalog_names(
@@ -1543,7 +1683,10 @@ async def _apply_found_catalog_names(
     The AI marked an item not_found / ambiguous, e.g. kept the user's spelling
     "brwon rice". If the catalog has a safe match for that name (≥ 0.80: only
     identity or small-typo matches get there), use the catalog product and price.
+    Also drops a needless customer question (see _drop_known_customer_question);
+    every AI return path goes through here.
     """
+    parsed = _drop_known_customer_question(parsed)
     if db is None or user_id is None:
         return parsed
     from app.services import inventory_service as _inventory_service  # noqa: PLC0415
@@ -1711,7 +1854,7 @@ async def parse_message(
             if prefetched_products is not None:
                 extracted_items = await prefetched_products
             else:
-                extracted_items = await extract_products_from_text(message)
+                extracted_items = await extract_products_from_text(_resolve_fractions(message))
             _logger.debug("Step 1 extracted: %s", extracted_items)
 
             # Fix any substitutions the Step 1 LLM made BEFORE catalog lookup.
