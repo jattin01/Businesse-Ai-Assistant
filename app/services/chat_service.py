@@ -421,7 +421,7 @@ async def _ambiguous_items_question(
         name = (item.get("name") or "").strip()
         if not catalog.get("matches"):
             catalog = await inventory_service.find_product_catalog_matches(db, user_id, name)
-        options = [m["product_name"] for m in catalog.get("matches", [])[:3]]
+        options = [m["product_name"] for m in catalog.get("matches", [])[:5]]
         if options:
             lines.append(f"'{name}' — kya aapka matlab {' ya '.join(options)} hai?")
         else:

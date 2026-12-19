@@ -248,6 +248,30 @@ def _item_score(query: str, item: Inventory) -> float:
     return name_score
 
 
+def _contains_query_words(query: str, candidate: str) -> bool:
+    """Every core word of the query is a word of the candidate, exactly or with
+    a small typo: "basmati rice" / "masmati" → "zeeba premium basmati rice"."""
+    q_core = _core_words(query)
+    c_core = _core_words(candidate)
+    if not q_core or not c_core or len(q_core) > len(c_core):
+        return False
+    return all(
+        any(qw == cw or _is_small_typo(qw, cw) for cw in c_core)
+        for qw in q_core
+    )
+
+
+def _option_score(query: str, item: Inventory) -> float:
+    """Ranking for the options shown when a name is not a safe match. A product
+    that contains the user's word ranks above one that only looks alike
+    ("1060 basmati rice" above "banskathi rice" for "basmati"). Callers cap this
+    below 0.80, so it never auto-selects a product."""
+    score = _item_score(query, item)
+    if _contains_query_words(query, item.product_name):
+        score = max(score, 0.75)
+    return score
+
+
 def _to_response(item: Inventory) -> InventoryItemResponse:
     return InventoryItemResponse(
         id=item.id,
@@ -428,7 +452,7 @@ async def find_product_catalog_matches(
     db: AsyncSession,
     user_id: int,
     product_name: str,
-    top_k: int = 3,
+    top_k: int = 5,
 ) -> dict:
     """
     Step 2: RAG fuzzy matching of a product name against the shop's inventory catalog.
@@ -473,7 +497,7 @@ async def find_product_catalog_matches(
         }
 
     scored = sorted(
-        [(i, min(_item_score(product_name, i), 0.79)) for i in all_inv],
+        [(i, min(_option_score(product_name, i), 0.79)) for i in all_inv],
         key=lambda x: x[1],
         reverse=True,
     )

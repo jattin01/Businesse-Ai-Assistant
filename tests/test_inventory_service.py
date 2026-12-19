@@ -119,6 +119,23 @@ async def test_find_product_catalog_matches_marks_variant_as_ambiguous() -> None
 
 
 @pytest.mark.asyncio
+async def test_options_rank_products_containing_the_word_first() -> None:
+    db = _FakeSession(_ScalarResult([
+        _inventory("banskathi rice"),
+        _inventory("1060 basmati rice"),
+        _inventory("zeeba premium basmati rice"),
+        _inventory("brown rice"),
+    ]))
+
+    result = await inventory_service.find_product_catalog_matches(db, 1, "basmati rice")
+
+    assert result["top_match_confidence"] < 0.80  # still a question, never auto-picked
+    names = [m["product_name"] for m in result["matches"]]
+    assert set(names[:2]) == {"1060 basmati rice", "zeeba premium basmati rice"}
+    assert "brown rice" not in names
+
+
+@pytest.mark.asyncio
 async def test_find_product_catalog_matches_rejects_generic_false_positive() -> None:
     db = _FakeSession(_ScalarResult([_inventory("amma sona mansoori rice")]))
 
