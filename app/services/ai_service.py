@@ -780,7 +780,8 @@ def _try_regex(clean: str) -> dict | None:
         rf"\b(rent|bijli|transport|labour|labor|petrol|diesel|"
         rf"maintenance|salary|mazdoori|kiraya|nashta|chai[\s-]+(?:nashta|paani|pani)|"
         rf"recharge|internet|wifi|polythene|polithin|thaili|thaile|safai|"
-        rf"phone\s+bill|gas\s+cylinder)\b[^\d]*{_AMT}",
+        rf"phone\s+bill|gas\s+cylinder|bhaa?da|bhada|auto\s+(?:bhaa?da|kiraya)|"
+        rf"rickshaw|riksha|tempo|gaadi\s+(?:bhaa?da|kiraya)|loading|palledari)\b[^\d]*{_AMT}",
         text,
     )
     if m:
@@ -832,6 +833,7 @@ SHOP EXPENSE (customer_name must be null):
   • Transport, petrol, diesel → type: "expense"
   • Maintenance, repair, salary → type: "expense"
   • Chai-nashta, mobile/internet recharge, polythene/thaili, safai, phone bill → "expense"
+  • Auto/rickshaw/tempo bhada, maal lane ka kiraya, loading → "expense" ("auto" is not a customer)
 
 KEY SIGNAL: Shopkeeper himself spending/paying → expense/purchase (no customer).
             Customer buying or paying the shopkeeper → sale/payment (customer required).
@@ -1908,6 +1910,28 @@ _PAY_PART_RE = re.compile(
 )
 
 
+_PRODUCT_Q_RE = re.compile(r"\bkaunsa\s+product\b|\bproduct\s+add\b", re.IGNORECASE)
+
+
+def _drop_not_found_product_question(parsed: dict) -> None:
+    """Every sale item has a name and quantity but some are not in the catalog:
+    the backend shows Add/Skip buttons, so "Kaunsa product add karna hai?" is
+    a needless question (the prompt already says clarification null)."""
+    question = parsed.get("clarification_needed") or ""
+    if not _PRODUCT_Q_RE.search(question):
+        return
+    sales = [t for t in parsed.get("transactions") or [] if t.get("type") == "sale"]
+    if not sales:
+        return
+    for tx in sales:
+        items = tx.get("items") or []
+        if not items or any(not (i.get("name") or "").strip() or i.get("quantity") in (None, 0) for i in items):
+            return
+        if not any(i.get("price_source") == "not_found" for i in items):
+            return
+    parsed["clarification_needed"] = None
+
+
 def _drop_sale_payment_question(parsed: dict) -> None:
     """The shopkeeper decided: a sale never asks how much was paid (the app shows
     the total; paid is filled there). Remove payment parts of the question."""
@@ -1937,6 +1961,7 @@ async def parse_message(message: str, *args, **kwargs) -> dict | None:
         parsed = _apply_message_rules(parsed, _preprocess(message))
         if parsed:
             _drop_sale_payment_question(parsed)
+            _drop_not_found_product_question(parsed)
         return parsed
     except Exception as exc:  # a rule must never lose a parse
         _logger.warning("message rules failed: %s", exc)

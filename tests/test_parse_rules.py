@@ -144,3 +144,17 @@ def test_payment_entry_still_asks_amount():
     parsed = {"transactions": [{"type": "payment"}], "clarification_needed": "Kitna paisa mila?"}
     _drop_sale_payment_question(parsed)
     assert parsed["clarification_needed"] == "Kitna paisa mila?"
+
+
+def test_auto_bhada_is_an_expense():
+    tx = _try_regex(_preprocess("auto bhada 150 diya maal lane ka"))["transactions"][0]
+    assert (tx["type"], tx["customer_name"], tx["amount_paid"]) == ("expense", None, 150)
+
+
+def test_not_found_product_gets_buttons_not_a_question():
+    from app.services.ai_service import _drop_not_found_product_question
+    parsed = {"transactions": [{"type": "sale", "items": [
+        {"name": "aata", "quantity": 3, "unit": "kg", "price_source": "not_found"}]}],
+        "clarification_needed": "Kaunsa product add karna hai? 🙏"}
+    _drop_not_found_product_question(parsed)
+    assert parsed["clarification_needed"] is None
