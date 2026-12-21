@@ -70,18 +70,34 @@ _PAID_FULL_RE = re.compile(
 )
 
 
+_DIGIT_GROUP_RE = re.compile(r"(?<=\d),(?=\d{2,3}\b)")
+# "दो हज़ार रुपये दिया" / "paanch sau rupaye diye": a money amount said in words.
+_MONEY_SAID_RE = re.compile(
+    r"(?:rupa?y[ae]?|rupees?|rs\.?|₹|रुपये|रुपए|रूपये|रुपया|हज़ार|हजार|सौ|hazaa?r|sau)\s*"
+    r"(?:(?:hi|he|bas|sirf|ही)\s+)?"
+    r"(?:diy[ae]|diye|de\s+diy[ae]|mil[ae]|jama|दिया|दिये|दिए|दी|दे\s+(?:दिया|दिए)|मिले|मिला|जमा)",
+    re.IGNORECASE,
+)
+
+
+def _plain_numbers(text: str) -> str:
+    """Devanagari digits → ASCII and "5,000" / "1,20,000" → 5000 / 120000."""
+    return _DIGIT_GROUP_RE.sub("", text.translate(_DEV_DIGITS))
+
+
 def _stated_paid_amount(text: str) -> float | None:
     """The one paid amount the message states as a number, else None (none,
     or several different ones: then the AI's split is kept)."""
-    values = {float(m.group(1)) for m in _STATED_PAID_RE.finditer(text.translate(_DEV_DIGITS))}
+    values = {float(m.group(1)) for m in _STATED_PAID_RE.finditer(_plain_numbers(text))}
     return values.pop() if len(values) == 1 else None
 
 
 def _paid_statement(text: str) -> str | None:
     """'amount' when a paid amount is given as a number, 'full' for "pura paisa
     diya" style, None when the message says nothing about payment."""
-    if (_PAID_AMOUNT_RE.search(text) or _PAID_PREFIX_RE.search(text)
-            or _stated_paid_amount(text) is not None):
+    plain = _plain_numbers(text)
+    if (_PAID_AMOUNT_RE.search(plain) or _PAID_PREFIX_RE.search(plain)
+            or _stated_paid_amount(text) is not None or _MONEY_SAID_RE.search(plain)):
         return "amount"
     if _PAID_FULL_RE.search(text):
         return "full"
@@ -570,6 +586,99 @@ def _build_transaction_draft(tx: dict) -> TransactionDraft:
     )
 
 
+_OPTION_QUESTION_RE = re.compile(r"^'(.+?)'\s+—\s+kaunsa product", re.IGNORECASE)
+_NEW_TX_WORDS_RE = re.compile(
+    r"\b(?:ne|ko|liya|liye|li|diya|diye|di|udhaa?r|baaki|baki)\b|ने|को|लिया|लिए|दिया|दिए",
+    re.IGNORECASE,
+)
+
+
+def _norm_name(name: str) -> str:
+    return " ".join(str(name or "").lower().split())
+
+
+async def _resolve_product_pick(
+    db: AsyncSession,
+    user_id: int,
+    raw_message: str,
+    pending_clarification: dict | None,
+) -> dict | None:
+    """
+    The last reply asked "'rice' — kaunsa product?" and this message names a
+    catalog product (a tapped option or a typed name). Put that product into
+    the pending sale in code: the model sometimes kept the old name, so the
+    same question came back again and again.
+    """
+    if not pending_clarification:
+        return None
+    full = pending_clarification.get("full_ai_response") or {}
+    sales = [t for t in full.get("transactions") or [] if t.get("type") == "sale"]
+    if len(sales) != 1:
+        return None
+    text = raw_message.strip()
+    if not text or len(text.split()) > 6 or _NEW_TX_WORDS_RE.search(text):
+        return None
+    items = sales[0].get("items") or []
+    asked = _OPTION_QUESTION_RE.match(pending_clarification.get("assistant_question") or "")
+    target = None
+    if asked:
+        target = next((i for i in items if _norm_name(i.get("name")) == _norm_name(asked.group(1))), None)
+    if target is None:
+        target = next((i for i in items if i.get("price_source") == "ambiguous"), None)
+    if target is None:
+        return None
+    try:
+        catalog = await inventory_service.find_product_catalog_matches(
+            db, user_id, _normalize_product_name(text)
+        )
+    except Exception as exc:
+        _logger.warning("product pick lookup failed: %s", exc)
+        return None
+    matches = catalog.get("matches") or []
+    if catalog.get("top_match_confidence", 0.0) < 0.80 or not matches:
+        return None
+    best = matches[0]
+    tx = json.loads(json.dumps(sales[0]))
+    index = items.index(target)
+    item = tx["items"][index]
+    resolved = dict(full.get("__resolved") or {})
+    resolved[_norm_name(target.get("name"))] = best["product_name"]
+    price = best.get("last_sale_price") or best.get("last_purchase_price")
+    item["name"] = best["product_name"]
+    item["price_source"] = "inventory"
+    item["rate_per_unit"] = float(price) if price else None
+    try:
+        item["subtotal"] = round(float(price) * float(item.get("quantity")), 2) if price else 0
+    except (TypeError, ValueError):
+        item["subtotal"] = 0
+    _logger.info("product pick: '%s' → '%s'", target.get("name"), best["product_name"])
+    return {"transactions": [tx], "confidence": "high", "clarification_needed": None,
+            "__resolved": resolved}
+
+
+def _keep_resolved_products(parsed: dict, pending_clarification: dict | None) -> None:
+    """A product the shopkeeper already picked stays picked on later turns,
+    even when the model rebuilds the sale from the first message."""
+    full = (pending_clarification or {}).get("full_ai_response") or {}
+    resolved = dict(full.get("__resolved") or {})
+    resolved.update(parsed.get("__resolved") or {})
+    if not resolved:
+        return
+    parsed["__resolved"] = resolved
+    pending_customers = {
+        _norm_name(t.get("customer_name")) for t in full.get("transactions") or [] if t.get("customer_name")
+    }
+    for tx in parsed.get("transactions") or []:
+        customer = _norm_name(tx.get("customer_name"))
+        if customer and pending_customers and customer not in pending_customers:
+            continue  # a new customer's sale: their "rice" may be another product
+        for item in tx.get("items") or []:
+            picked = resolved.get(_norm_name(item.get("name")))
+            if picked and _norm_name(picked) != _norm_name(item.get("name")):
+                item["name"] = picked
+                item["price_source"] = "ambiguous"  # re-checked against the catalog below
+
+
 async def _ambiguous_question_for_parsed(
     db: AsyncSession,
     user_id: int,
@@ -706,7 +815,9 @@ async def _process_tx(
 
     # ── Amount ────────────────────────────────────────────────────────────────
     try:
-        amount = Decimal(str(tx.get("total_amount", 0)))
+        # A sale still being built has total_amount null: that is 0 here, not
+        # an error ("Amount sahi likhiye" blocked the Add/Skip buttons).
+        amount = Decimal(str(tx.get("total_amount") or 0))
         if amount < 0:
             raise ValueError
     except (ValueError, Exception):
@@ -1088,7 +1199,12 @@ async def handle_message(
     shop_type = business.shop_type if business else "general"
 
     # ── Step 3: AI parse ──────────────────────────────────────────────────────
-    parsed = await ai_service.parse_message(
+    # A tapped / typed product for "'X' — kaunsa product?" is merged in code.
+    picked = await _resolve_product_pick(db, user_id, raw_message, pending_clarification)
+    if picked is not None:
+        if products_task is not None:
+            products_task.cancel()
+    parsed = picked if picked is not None else await ai_service.parse_message(
         raw_message,
         history=history,
         pending_clarification=pending_clarification,
@@ -1101,6 +1217,7 @@ async def handle_message(
     )
 
     if parsed is not None:
+        _keep_resolved_products(parsed, pending_clarification)
         _annotate_paid_statement(parsed, raw_message, pending_clarification)
 
     if parsed is None:
@@ -1380,11 +1497,61 @@ async def confirm_customer(
         else:
             customer = await customer_service.get_or_create(db, user_id, name)
 
-    tx_type = tx.get("type", "").lower()
     try:
-        amount = Decimal(str(tx.get("total_amount", 0)))
+        amount = Decimal(str(tx.get("total_amount") or 0))
     except Exception:
         return ChatResponse(reply="Amount sahi nahi hai. Phir se try karo")
+
+    # The same confirm sent again (double tap, retry): never record twice.
+    fingerprint = _confirm_fingerprint(tx, customer.id)
+    lock = _CONFIRM_LOCKS.setdefault(user_id, asyncio.Lock())
+    async with lock:
+        earlier = await _recent_confirm(db, user_id, fingerprint)
+        if earlier is not None:
+            _logger.warning("duplicate confirm ignored for user %s: %s", user_id, fingerprint)
+            return ChatResponse(reply=f"Yeh entry pehle hi record ho chuki hai ✅\n\n{earlier}")
+        return await _record_confirmed(db, user_id, customer, tx, amount, fingerprint)
+
+
+_CONFIRM_LOCKS: dict[int, asyncio.Lock] = {}
+_DUPLICATE_WINDOW = timedelta(minutes=3)
+
+
+def _confirm_fingerprint(tx: dict, customer_id: int) -> str:
+    items = sorted(
+        (str(i.get("name") or "").strip().lower(), str(i.get("quantity")), str(i.get("unit")))
+        for i in tx.get("items") or []
+    )
+    return json.dumps([
+        str(tx.get("type") or "").lower(), customer_id,
+        str(tx.get("total_amount")), str(tx.get("amount_paid")), items,
+    ], sort_keys=True)
+
+
+async def _recent_confirm(db: AsyncSession, user_id: int, fingerprint: str) -> str | None:
+    """Reply of an identical confirm recorded in the last few minutes, if any."""
+    since = datetime.now(timezone.utc) - _DUPLICATE_WINDOW
+    logs = (await db.execute(
+        select(MessageLog)
+        .where(MessageLog.user_id == user_id, MessageLog.created_at >= since)
+        .order_by(MessageLog.id.desc())
+        .limit(20)
+    )).scalars().all()
+    for log in logs:
+        if (log.ai_response or {}).get("__confirm_fp") == fingerprint:
+            return log.reply
+    return None
+
+
+async def _record_confirmed(
+    db: AsyncSession,
+    user_id: int,
+    customer,
+    tx: dict,
+    amount: Decimal,
+    fingerprint: str,
+) -> ChatResponse:
+    tx_type = tx.get("type", "").lower()
 
     raw_items: list = tx.get("items", [])
     note: str | None = tx.get("note")
@@ -1412,7 +1579,8 @@ async def confirm_customer(
                 msg += f"\n➕ ₹{extra:,.0f} zyada mile — purane udhaar mein jama"
             else:
                 msg += f"\n➕ ₹{extra:,.0f} zyada mile (koi purana udhaar nahi tha)"
-        confirmed_log = {"transactions": [], "confidence": "high", "clarification_needed": None}
+        confirmed_log = {"transactions": [], "confidence": "high", "clarification_needed": None,
+                         "__confirm_fp": fingerprint}
         phone_part = f" ({customer.phone})" if customer.phone else ""
         await _log(db, user_id, f"[Confirmed: {customer.name}{phone_part}]", confirmed_log, msg)
         await db.flush()
@@ -1447,7 +1615,8 @@ async def confirm_customer(
             f"✅ Payment received\n💰 ₹{amount:,.0f}\n👤 {customer.name}"
             f"\n⏳ Remaining: ₹{customer.pending:,.0f}"
         )
-        confirmed_log = {"transactions": [], "confidence": "high", "clarification_needed": None}
+        confirmed_log = {"transactions": [], "confidence": "high", "clarification_needed": None,
+                         "__confirm_fp": fingerprint}
         phone_part = f" ({customer.phone})" if customer.phone else ""
         await _log(db, user_id, f"[Confirmed: {customer.name}{phone_part}]", confirmed_log, msg)
         await db.flush()

@@ -1455,6 +1455,8 @@ def _preprocess(message: str) -> str:
     text = message.strip()
     text = re.sub(r"₹\s*", "Rs ", text)
     text = re.sub(r"\b(rs\.?|inr)\s*", "Rs ", text, flags=re.IGNORECASE)
+    # "5,000" / "1,20,000" → 5000 / 120000 (else the comma splits the number)
+    text = re.sub(r"(?<=\d),(?=\d{2,3}\b)", "", text)
     text = _resolve_fractions(text)
     # Convert spoken Hindi number words to digits
     for word, digit in sorted(_HINDI_ONES.items(), key=lambda x: -len(x[0])):

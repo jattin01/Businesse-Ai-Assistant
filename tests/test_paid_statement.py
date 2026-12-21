@@ -33,3 +33,26 @@ def test_two_different_amounts_keep_model_split():
     parsed = _sale(paid=100, total=200)
     _annotate_paid_statement(parsed, "Raju ne 500 diye aur Sunita ko 2 kg cheeni di 100 diye", None)
     assert parsed["transactions"][0]["amount_paid"] == 100
+
+
+@pytest.mark.parametrize("message, expected", [
+    ("आकाश ने अभी 10 किलो आटा लिया और मुझे 5,000 रुपये दिए हैं", 5000),   # was read as 000
+    ("Ram ko 1 bori chawal, 1,20,000 diye", 120000),
+])
+def test_grouped_numbers_are_read_whole(message, expected):
+    parsed = _sale(paid=0, total=1000)
+    _annotate_paid_statement(parsed, message, None)
+    assert parsed["transactions"][0]["amount_paid"] == expected
+
+
+def test_amount_in_words_keeps_model_paid():
+    # "दो हज़ार रुपये दिया": no digits, but money was said → model's 2000 is kept
+    parsed = _sale(paid=2000, total=2000)
+    _annotate_paid_statement(parsed, "गौरव ने एक kg आटा लिया और उसने दो हज़ार रुपये दिया।", None)
+    assert parsed["transactions"][0]["paid_stated"] == "amount"
+
+
+def test_goods_diya_is_not_a_payment():
+    parsed = _sale(paid=90, total=90)
+    _annotate_paid_statement(parsed, "Ram ko 2 kg aata diya", None)
+    assert "paid_stated" not in parsed["transactions"][0]
