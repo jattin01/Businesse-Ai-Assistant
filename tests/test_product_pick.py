@@ -57,3 +57,14 @@ def test_picked_product_survives_a_rebuilt_sale():
                                "items": [{"name": "basmati rice", "quantity": 2}]}]}
     _keep_resolved_products(other, pending)
     assert other["transactions"][0]["items"][0]["name"] == "basmati rice"
+
+
+@pytest.mark.parametrize("spoken, cleaned", [
+    ("[साँस लेने की आवाज़] अ, आकाश ने, अ, 1 kg बासमती rice", "आकाश ने, 1 kg बासमती rice"),
+    ("[अधिसूचना की आवाज़] अनुज ने अभी दो किलो brown rice लिया", "अनुज ने अभी दो किलो brown rice लिया"),
+    ("[Musik]", ""),
+    ("umm Pappu ne na 500 rupay", "Pappu ne na 500 rupay"),
+    ("अमित ने आटा लिया", "अमित ने आटा लिया"),
+])
+def test_voice_noise_is_removed(spoken, cleaned):
+    assert chat_service._strip_voice_noise(spoken) == cleaned

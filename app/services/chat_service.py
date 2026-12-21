@@ -725,6 +725,20 @@ _OTHER_Q_RE = re.compile(
 )
 
 
+_SOUND_TAG_RE = re.compile(r"\[[^\]\n]{1,40}\]")
+_HESITATION_RE = re.compile(r"(?<!\S)(?:अ+|उ+म+|ummm*|uhh*|aaa+)[,.।]?(?=\s|$)", re.IGNORECASE)
+
+
+def _strip_voice_noise(message: str) -> str:
+    """Drop speech-to-text sound tags ("[Musik]", "[अधिसूचना की आवाज़]") and bare
+    hesitation sounds ("अ,", "अअअ", "umm"), which made the parser give up."""
+    text = _SOUND_TAG_RE.sub(" ", message or "")
+    text = _HESITATION_RE.sub(" ", text)
+    text = re.sub(r"\s+([,.।])", r"\1", text)
+    text = re.sub(r"^[\s,.।]+", "", text)
+    return re.sub(r"\s{2,}", " ", text).strip()
+
+
 async def _product_question_already_answered(
     db: AsyncSession, user_id: int, parsed: dict, question: str,
 ) -> bool:
@@ -1216,6 +1230,13 @@ async def handle_message(
       4. Validate + record transactions
       5. Log → respond (with muril_analysis attached)
     """
+    # Voice typing adds sound tags and hesitations: "[साँस लेने की आवाज़] अ, आकाश ने…"
+    raw_message = _strip_voice_noise(raw_message)
+    if not raw_message:
+        reply = "Awaaz saaf nahi aayi. Dobara boliye ya likhiye."
+        await _log(db, user_id, "[sirf awaaz]", None, reply)
+        return ChatResponse(reply=reply)
+
     # ── Greeting fast-path ────────────────────────────────────────────────────
     if _GREETING_RE.match(raw_message.strip()):
         reply = _greeting_reply(raw_message)
