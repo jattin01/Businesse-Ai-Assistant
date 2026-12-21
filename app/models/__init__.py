@@ -9,6 +9,7 @@ from app.models.message_log import MessageLog
 from app.models.notification_log import NotificationLog
 from app.models.reminder_log import ReminderLog
 from app.models.inventory import Inventory
+from app.models.product_alias import ProductAlias
 
 __all__ = [
     "TimestampMixin",
@@ -22,4 +23,5 @@ __all__ = [
     "NotificationLog",
     "ReminderLog",
     "Inventory",
+    "ProductAlias",
 ]

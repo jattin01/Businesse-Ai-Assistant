@@ -31,7 +31,13 @@ from app.schemas.chat import (
     TransactionDraft,
     TransactionDraftItem,
 )
-from app.services import ai_service, customer_service, inventory_service, transaction_service
+from app.services import (
+    ai_service,
+    alias_service,
+    customer_service,
+    inventory_service,
+    transaction_service,
+)
 from app.services.ai_tools import _normalize_product_name
 from app.services.muril_service import muril_service
 from app.services.push_notification_service import push_notification_service
@@ -474,7 +480,8 @@ async def _validate_sale_items(
             if catalog.get("top_match_confidence", 0.0) >= 0.80:
                 results.append((item, "found", catalog))
             else:
-                results.append((item, price_source, {}))
+                learned = await _learned_catalog(db, user_id, item)
+                results.append(learned or (item, price_source, {}))
             continue
 
         # Authoritative catalog check for all other cases (including price_source "inventory"
@@ -483,11 +490,35 @@ async def _validate_sale_items(
         top_conf = catalog.get("top_match_confidence", 0.0)
         if top_conf >= 0.80:
             results.append((item, "found", catalog))
+            continue
+        learned = await _learned_catalog(db, user_id, item)
+        if learned:
+            results.append(learned)
         elif top_conf >= 0.50:
             results.append((item, "ambiguous", catalog))
         else:
             results.append((item, "not_found", catalog))
     return results
+
+
+async def _learned_catalog(db: AsyncSession, user_id: int, item: dict) -> tuple[dict, str, dict] | None:
+    """This shop picked the same product for this word before (see alias_service):
+    use it without asking. The item remembers the word, so the summary can say
+    so and a change in the draft lowers the trust."""
+    name = (item.get("name") or "").strip()
+    try:
+        product = await alias_service.learned_product(db, user_id, name)
+        if not product:
+            return None
+        catalog = await inventory_service.find_product_catalog_matches(db, user_id, product)
+    except Exception as exc:
+        _logger.warning("learned product lookup failed for '%s': %s", name, exc)
+        return None
+    matches = [m for m in catalog.get("matches") or [] if m.get("product_name") == product]
+    if not matches:
+        return None
+    _logger.info("learned product: '%s' → '%s'", name, product)
+    return ({**item, "learned_from": name}, "found", {**catalog, "matches": matches})
 
 
 async def _ambiguous_items_question(
@@ -511,6 +542,12 @@ async def _ambiguous_items_question(
         if not catalog.get("matches"):
             catalog = await inventory_service.find_product_catalog_matches(db, user_id, name)
         options = [m["product_name"] for m in catalog.get("matches", [])[:5]]
+        try:
+            earlier = await alias_service.preferred_order(db, user_id, name)
+        except Exception:
+            earlier = []
+        if earlier:
+            options = (earlier + [o for o in options if o not in earlier])[:5]
         if options:
             groups.append(ProductOptionGroup(item_name=name, options=options))
         else:
@@ -542,6 +579,8 @@ def _build_order_summary(tx: dict) -> str:
         unit = item.get("unit") or "piece"
         rate = item.get("rate_per_unit")
         subtotal = float(item.get("subtotal") or 0)
+        if item.get("learned_from"):
+            name = f"{name} (pichhli baar wala)"
         if rate is not None:
             lines.append(f"  {name}: Rs{rate}/{unit} x {qty} = Rs{subtotal:.0f}")
         else:
@@ -652,6 +691,7 @@ async def _resolve_product_pick(
     except (TypeError, ValueError):
         item["subtotal"] = 0
     _logger.info("product pick: '%s' → '%s'", target.get("name"), best["product_name"])
+    await alias_service.record_pick(db, user_id, target.get("name") or "", best["product_name"])
     return {"transactions": [tx], "confidence": "high", "clarification_needed": None,
             "__resolved": resolved}
 
@@ -677,6 +717,34 @@ def _keep_resolved_products(parsed: dict, pending_clarification: dict | None) ->
             if picked and _norm_name(picked) != _norm_name(item.get("name")):
                 item["name"] = picked
                 item["price_source"] = "ambiguous"  # re-checked against the catalog below
+
+
+_PRODUCT_ONLY_Q_RE = re.compile(r"\b(?:kaunsa|konsa|kaun\s+sa|which)\b", re.IGNORECASE)
+_OTHER_Q_RE = re.compile(
+    r"\b(?:paisa|paise|amount|kitna|kitni|kitne|quantity|naam|customer|mobile)\b", re.IGNORECASE,
+)
+
+
+async def _product_question_already_answered(
+    db: AsyncSession, user_id: int, parsed: dict, question: str,
+) -> bool:
+    """True when the model's question only asks which product, and every sale
+    item is settled by the catalog or this shop's learned picks."""
+    if not _PRODUCT_ONLY_Q_RE.search(question or "") or _OTHER_Q_RE.search(question or ""):
+        return False
+    sales = [t for t in parsed.get("transactions") or [] if t.get("type") == "sale"]
+    if not sales:
+        return False
+    for tx in sales:
+        if tx.get("amount_paid") is None:
+            return False
+        items = [i for i in tx.get("items") or [] if (i.get("name") or "").strip()]
+        if not items or any(i.get("quantity") in (None, 0) for i in items):
+            return False
+        statuses = await _validate_sale_items(db, user_id, items)
+        if any(status != "found" for _, status, _ in statuses):
+            return False
+    return True
 
 
 async def _ambiguous_question_for_parsed(
@@ -762,8 +830,13 @@ def _apply_db_prices(
     pending = max(round(fresh_total - amount_paid, 2), 0.0)
     extra = max(round(amount_paid - fresh_total, 2), 0.0)
 
+    learned = [
+        {"said": i["learned_from"], "product": i.get("name")}
+        for i in new_items if i.get("learned_from")
+    ]
     return {
         **tx,
+        **({"__learned": learned} if learned else {}),
         "items": new_items,
         "total_amount": fresh_total,
         "calculated_total": fresh_total,
@@ -1404,15 +1477,20 @@ async def handle_message(
                     muril_analysis=muril_response,
                 )
 
-            # Bug 1: scrub any Devanagari that slipped past ai_service post-processing
-            clarification = _scrub(clarification)
-            await _log(db, user_id, raw_message, parsed, clarification)
-            return ChatResponse(
-                reply=clarification,
-                confidence=parsed.get("confidence", "low"),
-                clarification_needed=clarification,
-                muril_analysis=muril_response,
-            )
+            if await _product_question_already_answered(db, user_id, parsed, clarification):
+                # The model asked which product, but this shop's earlier picks
+                # settle it: go on without asking.
+                parsed["clarification_needed"] = None
+            else:
+                # Bug 1: scrub any Devanagari that slipped past ai_service post-processing
+                clarification = _scrub(clarification)
+                await _log(db, user_id, raw_message, parsed, clarification)
+                return ChatResponse(
+                    reply=clarification,
+                    confidence=parsed.get("confidence", "low"),
+                    clarification_needed=clarification,
+                    muril_analysis=muril_response,
+                )
         # else: fall through to _process_tx — it will detect the not_found items
         # and return inventory_action_needed with the pending_transaction.
 
@@ -1561,6 +1639,7 @@ async def _record_confirmed(
     response_items = _build_items(raw_items)
 
     if tx_type == "sale":
+        await alias_service.confirm_feedback(db, user_id, tx)
         recorded_tx = await transaction_service.record_sale(
             db, user_id, customer, amount, pending_amount, is_credit, raw_items, note
         )
