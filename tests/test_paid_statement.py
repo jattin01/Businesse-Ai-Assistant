@@ -56,3 +56,15 @@ def test_goods_diya_is_not_a_payment():
     parsed = _sale(paid=90, total=90)
     _annotate_paid_statement(parsed, "Ram ko 2 kg aata diya", None)
     assert "paid_stated" not in parsed["transactions"][0]
+
+
+def test_unstated_payment_is_zero_and_said_so():
+    from app.services.chat_service import _build_order_summary, _default_unstated_payment
+    parsed = {"transactions": [{"type": "sale", "customer_name": "Ram", "amount_paid": None,
+                                "total_amount": 240, "items": [{"name": "1060 basmati rice", "quantity": 2,
+                                                                "unit": "kg", "rate_per_unit": 120, "subtotal": 240}]}]}
+    _default_unstated_payment(parsed)
+    tx = parsed["transactions"][0]
+    assert (tx["amount_paid"], tx["paid_unstated"]) == (0, True)
+    summary = _build_order_summary(tx)
+    assert "paisa nahi bataya" in summary and "Baaki: Rs240" in summary

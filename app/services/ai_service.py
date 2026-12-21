@@ -968,10 +968,13 @@ SPECIAL CASE — user says "mujhe nhi pata", "db se fetch karo", "check karo inv
 Never skip the tool call when a product name is identified and rate is unknown.
 
 ══════════════════════════════════════════════
-PAYMENT AMOUNT — MANDATORY FOR EVERY SALE
+PAYMENT AMOUNT ON A SALE — NEVER ASK
 ══════════════════════════════════════════════
-  • amount_paid is REQUIRED for every sale transaction.
-  • If user has NOT explicitly stated how much was paid → ALWAYS ask: "Kitna paisa diya? Amount batao 💰"
+  • If the user stated how much was paid → amount_paid = that amount.
+  • If the user did NOT say anything about payment (or says "pta nahi", "baad mein",
+    "total batao") → amount_paid: null and DO NOT ask about payment. The app shows the
+    total and the shopkeeper fills the paid amount there.
+  • A PAYMENT transaction (customer paying money) still needs its amount: ask if missing.
   • Do NOT assume full payment (amount_paid = total) unless user explicitly says:
     "poora diya", "full payment", "saara diya", "sab diya", "cash diya", "online diya", "paid in full"
   • Only after knowing amount_paid → set is_credit=true if pending_amount > 0.
@@ -1077,7 +1080,7 @@ For SALE (STRICT — ALL 4 are mandatory before recording):
              ⛔ For not_found: set clarification_needed: null. ALWAYS include in transactions[].
              The BACKEND detects not_found items and shows Add/Skip buttons automatically.
              ⛔ NEVER ask user for rate in ANY case. NEVER ask "rate kya tha?" or "per kg batao".
-  Step 5 — amount_paid missing → ask "Kitna paisa diya? Amount batao 💰"
+  Step 5 — sale amount_paid not said → leave it null. Never ask about payment on a sale.
 
 QUANTITY RULES — MANDATORY:
   • quantity MUST be a positive number for every item in a sale.
@@ -1105,8 +1108,8 @@ NEVER ask for something already answered in this conversation.
 
 ONE QUESTION PER TURN — save the shopkeeper's time:
   • When several things are missing, ask for ALL of them in ONE clarification_needed,
-    in the order above. e.g. quantity + payment missing →
-    "Cheeni kitni di aur paisa kitna mila? (jaise: 2 kg, 100 diye / udhaar)"
+    in the order above (never payment on a sale). e.g. two quantities missing →
+    "Cheeni aur daal kitni di? (jaise: 2 kg cheeni, 1 kg daal)"
   • Udhaar/sale with an amount but no product ("Suresh ko 300 udhaar diye") → ask product
     and quantity together: "Suresh ko Rs300 ka kaunsa maal diya? Product aur quantity batao".
     Do NOT first ask "cash ya maal?" as a separate question.
@@ -1124,7 +1127,7 @@ LANGUAGE RULE — MANDATORY FOR ALL TEXT
 ALL text in every field (clarification_needed, note, reply hints) MUST be in Roman Hinglish.
 NEVER use Devanagari characters anywhere — even if the user writes in Devanagari, always reply in Roman script.
 ✅ "Kis customer ko diya? Naam batao"
-✅ "Kitna paisa diya? Amount batao"
+✅ "Kitna paisa mila? Amount batao" (payment entry only, never on a sale)
 ❌ BAD: "Rate kya tha? Per kg batao" (asks for rate — forbidden)
 ❌ BAD: "कृपया वस्तु का नाम बताइए" (Devanagari — forbidden)
 ❌ BAD: "Please provide the customer name" (pure English — forbidden)
@@ -1900,11 +1903,41 @@ def _apply_message_rules(parsed: dict | None, clean: str) -> dict | None:
     return parsed
 
 
+_PAY_PART_RE = re.compile(
+    r"\b(?:paisa|paise|payment|amount)\b|\bkitna\s+mila\b|\bkitne\s+mile\b", re.IGNORECASE,
+)
+
+
+def _drop_sale_payment_question(parsed: dict) -> None:
+    """The shopkeeper decided: a sale never asks how much was paid (the app shows
+    the total; paid is filled there). Remove payment parts of the question."""
+    question = parsed.get("clarification_needed")
+    txs = parsed.get("transactions") or []
+    if not question or not any(t.get("type") == "sale" for t in txs):
+        return
+    if any(t.get("type") in ("payment", "expense") for t in txs):
+        return
+    text = re.sub(r"\s+aur\s+(?:paisa|paise)\s+kitna\s+mila", "", question, flags=re.IGNORECASE)
+    text = re.sub(r"\s+aur\s+(?:paisa|paise|amount|payment)(?=\s+bata)", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*\((?:jaise|e\.g\.)[^)]*\)", "", text, flags=re.IGNORECASE)
+    parts = re.split(r"(?<=[?!.।])\s+", text.strip())
+    kept = " ".join(p for p in parts if not _PAY_PART_RE.search(p)).strip()
+    if kept == text.strip() and text == question:
+        return  # nothing about payment
+    kept = re.sub(r"[💰🙏]", "", kept).strip()
+    if kept != question.strip():
+        _logger.info("dropped sale payment question: %r → %r", question, kept or None)
+    parsed["clarification_needed"] = kept or None
+
+
 async def parse_message(message: str, *args, **kwargs) -> dict | None:
     """parse_message_raw plus the deterministic rules from the user's own words."""
     parsed = await _parse_message_raw(message, *args, **kwargs)
     try:
-        return _apply_message_rules(parsed, _preprocess(message))
+        parsed = _apply_message_rules(parsed, _preprocess(message))
+        if parsed:
+            _drop_sale_payment_question(parsed)
+        return parsed
     except Exception as exc:  # a rule must never lose a parse
         _logger.warning("message rules failed: %s", exc)
         return parsed

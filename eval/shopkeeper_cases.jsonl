@@ -89,7 +89,7 @@
 {"id": "ask-03", "message": "Sunita ne saman liya", "expected": {"ask": true, "customer_name": "Sunita"}, "tags": ["ask", "missing-product"]}
 {"id": "ask-04", "message": "500 diye", "expected": {"ask": true}, "tags": ["ask", "missing-name"]}
 {"id": "ask-05", "message": "udhaar likh do", "expected": {"ask": true}, "tags": ["ask", "missing-everything"]}
-{"id": "ask-06", "message": "Pappu ko 3 kg aata diya", "expected": {"ask": true, "customer_name": "Pappu", "items": [{"name": ["atta", "aata", "gehun atta", "gehu atta"], "quantity": 3, "unit": "kg"}]}, "tags": ["ask", "missing-payment"]}
+{"id": "ask-06", "message": "Pappu ko 3 kg aata diya", "expected": {"ask": false, "customer_name": "Pappu", "amount_paid": null, "items": [{"name": ["atta", "aata", "gehun atta", "gehu atta"], "quantity": 3, "unit": "kg"}]}, "tags": ["sale", "missing-payment", "no-payment-question"], "note": "shop decision 21 Dec: a sale never asks for payment; paid stays empty (app shows 0, editable)"}
 {"id": "ask-07", "message": "Mohan ko maal diya", "expected": {"ask": true, "customer_name": "Mohan"}, "tags": ["ask", "missing-product"]}
 {"id": "ask-08", "message": "payment aaya 700", "expected": {"ask": true}, "tags": ["ask", "missing-name"]}
 {"id": "n-01", "message": "hello", "expected": {"tx_count": 0, "customer_name": null}, "tags": ["noise"], "note": "the app answers greetings in chat_service before the parser; the parser must just not invent a transaction"}

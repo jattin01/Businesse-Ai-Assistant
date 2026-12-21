@@ -120,3 +120,27 @@ def test_customer_ne_kharida_is_a_sale(message, kind):
     parsed = {"transactions": [{"type": "purchase", "customer_name": None, "items": []}],
               "clarification_needed": None}
     assert _apply_message_rules(parsed, _preprocess(message))["transactions"][0]["type"] == kind
+
+
+@pytest.mark.parametrize("question, expected", [
+    ("Kitna paisa diya? Amount batao 💰", None),
+    ("Mukesh ko kaunsa maal diya? Paisa kitna mila? 💰", "Mukesh ko kaunsa maal diya?"),
+    ("Cheeni kitni di aur paisa kitna mila? (jaise: 2 kg, 100 diye / udhaar)", "Cheeni kitni di?"),
+    ("Sabki quantity aur paisa batao", "Sabki quantity batao"),
+    ("'rice' inventory mein pakka nahi mila. Sahi product ka naam likhiye.",
+     "'rice' inventory mein pakka nahi mila. Sahi product ka naam likhiye."),
+    ("Suresh ko Rs300 ka kaunsa maal udhaar diya? Product aur quantity batao",
+     "Suresh ko Rs300 ka kaunsa maal udhaar diya? Product aur quantity batao"),
+])
+def test_sale_never_asks_for_payment(question, expected):
+    from app.services.ai_service import _drop_sale_payment_question
+    parsed = {"transactions": [{"type": "sale"}], "clarification_needed": question}
+    _drop_sale_payment_question(parsed)
+    assert parsed["clarification_needed"] == expected
+
+
+def test_payment_entry_still_asks_amount():
+    from app.services.ai_service import _drop_sale_payment_question
+    parsed = {"transactions": [{"type": "payment"}], "clarification_needed": "Kitna paisa mila?"}
+    _drop_sale_payment_question(parsed)
+    assert parsed["clarification_needed"] == "Kitna paisa mila?"

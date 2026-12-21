@@ -135,6 +135,15 @@ def _annotate_paid_statement(
             tx.setdefault("paid_stated", stated)
 
 
+def _default_unstated_payment(parsed: dict) -> None:
+    """A sale where nothing was said about payment: paid 0, shown as such in the
+    summary so the shopkeeper fills it in the card instead of being asked."""
+    for tx in parsed.get("transactions") or []:
+        if tx.get("type") == "sale" and tx.get("amount_paid") is None:
+            tx["amount_paid"] = 0
+            tx["paid_unstated"] = True
+
+
 def _quantity_question(names: list[str], parsed: dict) -> str:
     """Ask for missing quantities — and, when the payment is unknown too, for the
     amount in the same message, so the shopkeeper answers once instead of twice."""
@@ -143,9 +152,7 @@ def _quantity_question(names: list[str], parsed: dict) -> str:
         tx.get("type") == "sale" and tx.get("amount_paid") is None
         for tx in (parsed.get("transactions") or [])
     )
-    if amount_missing:
-        what = f"{label[:1].upper()}{label[1:]} kitna diya" if label else "Kaunsa product kitna diya"
-        return f"{what} aur paisa kitna mila? (jaise: 2 kg, 100 diye / udhaar)"
+    del amount_missing  # payment is never asked on a sale (shop's decision)
     return f"Kitna diya? {label or 'Product'} ki quantity batao"
 
 
@@ -587,7 +594,10 @@ def _build_order_summary(tx: dict) -> str:
             lines.append(f"  {name}: {qty} {unit} (rate pending)")
 
     lines.append(f"Total: Rs{total:.0f}")
-    lines.append(f"Mila: Rs{paid:.0f}")
+    if tx.get("paid_unstated") and paid == 0:
+        lines.append("Mila: Rs0 (paisa nahi bataya — udhaar maana. Mila ho to Edit karke bhariye)")
+    else:
+        lines.append(f"Mila: Rs{paid:.0f}")
     if pending > 0:
         lines.append(f"Baaki: Rs{pending:.0f}")
     extra = float(tx.get("extra_paid") or 0)
@@ -1040,8 +1050,9 @@ async def _process_tx(
         # Guard: items collected but amount_paid still unknown → ask before
         # proceeding to customer lookup, which would trigger a premature flow.
         if tx.get("amount_paid") is None:
-            q = "Kitna paisa diya? Amount batao 💰"
-            return None, None, ChatResponse(reply=q, clarification_needed=q), None
+            # Never ask on a sale: paid 0 until the shopkeeper fills it in the card.
+            tx["amount_paid"] = 0
+            tx["paid_unstated"] = True
 
     # ── Sale / Payment — need customer ────────────────────────────────────────
     customer_name: str | None = tx.get("customer_name")
@@ -1313,6 +1324,7 @@ async def handle_message(
     if parsed is not None:
         _keep_resolved_products(parsed, pending_clarification)
         _annotate_paid_statement(parsed, raw_message, pending_clarification)
+        _default_unstated_payment(parsed)
 
     if parsed is None:
         reply = "Samajh nahi aaya, thoda clear likhiye"
