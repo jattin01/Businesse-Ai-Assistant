@@ -189,3 +189,43 @@ async def test_adjust_stock_does_not_mutate_similar_existing_product() -> None:
     assert len(db.added) == 1
     assert db.added[0].product_name == "1060 basmati rice"
     assert db.added[0].quantity == Decimal("0")
+
+
+def test_split_qty_unit_reads_number_and_unit() -> None:
+    assert inventory_service._split_qty_unit("10000 KG") == (Decimal("10000"), "kg")
+    assert inventory_service._split_qty_unit("10,000 kg") == (Decimal("10000"), "kg")
+    assert inventory_service._split_qty_unit("5 L") == (Decimal("5"), "litre")
+    assert inventory_service._split_qty_unit("50") == (Decimal("50"), None)
+    assert inventory_service._split_qty_unit(None) == (None, None)
+
+
+def test_inventory_quantity_column_wins_over_pack_size_quantity() -> None:
+    headers = ["Product Name", "Quantity", "Inventory Quantity", "Selling Price"]
+    assert [inventory_service._canonical_col(h) for h in headers] == [
+        "product_name", "quantity", "stock_quantity", "last_sale_price",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_import_uses_inventory_quantity_and_its_unit() -> None:
+    csv_bytes = (
+        "Category,Product Name,Quantity,Inventory Quantity,Purchase Price,Selling Price\n"
+        "Basmati Rice,1060 Basmati Rice,1 KG,10000 KG,76,95\n"
+    ).encode()
+    added: list[Inventory] = []
+
+    class _Db:
+        async def execute(self, *_a, **_k):
+            return _ScalarResult([])
+
+        def add(self, obj) -> None:
+            added.append(obj)
+
+        async def flush(self) -> None:
+            return None
+
+    summary = await inventory_service.import_inventory_from_file(_Db(), 1, csv_bytes, "inv.csv")
+    assert summary.imported == 1
+    assert added[0].quantity == Decimal("10000")
+    assert added[0].unit == "kg"
+    assert added[0].last_sale_price == Decimal("95")

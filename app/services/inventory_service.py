@@ -23,9 +23,10 @@ from app.schemas.inventory import (
 ZERO = Decimal("0")
 
 _UNIT_ALIASES: dict[str, str] = {
-    "kilo": "kg", "kilogram": "kg", "kilograms": "kg",
-    "gram": "g", "grams": "g",
-    "litre": "litre", "liter": "litre", "ltr": "litre",
+    "kilo": "kg", "kilogram": "kg", "kilograms": "kg", "kgs": "kg",
+    "gram": "g", "grams": "g", "gm": "g", "gms": "g",
+    "litre": "litre", "liter": "litre", "ltr": "litre", "l": "litre", "lt": "litre",
+    "litres": "litre", "liters": "litre",
     "pieces": "piece", "pcs": "piece", "pc": "piece",
     "dozen": "dozen", "dz": "dozen",
     "packet": "packet", "pack": "packet",
@@ -665,6 +666,20 @@ _COLUMN_ALIASES: dict[str, str] = {
     "qty": "quantity",
     "stock": "quantity",
     "stock qty": "quantity",
+    # stock on hand — wins over a plain "quantity" column, which some sheets
+    # use for the pack size ("1 KG") instead of the stock
+    "inventory quantity": "stock_quantity",
+    "inventory qty": "stock_quantity",
+    "inventory": "stock_quantity",
+    "stock quantity": "stock_quantity",
+    "available quantity": "stock_quantity",
+    "available qty": "stock_quantity",
+    "available stock": "stock_quantity",
+    "current stock": "stock_quantity",
+    "closing stock": "stock_quantity",
+    "opening stock": "stock_quantity",
+    "stock in hand": "stock_quantity",
+    "in stock": "stock_quantity",
     # unit
     "uom": "unit",
     "unit of measure": "unit",
@@ -699,6 +714,21 @@ def _safe_decimal(value: str | None) -> Decimal | None:
         return Decimal(str(value).strip().replace(",", ""))
     except InvalidOperation:
         return None
+
+
+_QTY_UNIT_RE = re.compile(r"^\s*(-?[\d,]*\.?\d+)\s*([a-zA-Z.]*)\s*$")
+
+
+def _split_qty_unit(value: str | None) -> tuple[Decimal | None, str | None]:
+    """'10000 KG' -> (10000, 'kg'); '10,000' -> (10000, None); 'abc' -> (None, None)."""
+    if value is None:
+        return None, None
+    m = _QTY_UNIT_RE.match(str(value))
+    if not m:
+        return _safe_decimal(value), None
+    qty = _safe_decimal(m.group(1))
+    unit = m.group(2).strip(".").lower()
+    return qty, (_norm_unit(unit) if unit else None)
 
 
 def _parse_rows_from_csv(content: bytes) -> list[dict]:
@@ -753,8 +783,11 @@ async def import_inventory_from_file(
             continue
 
         norm_name = _norm(raw_name)
-        qty = _safe_decimal(row.get("quantity", "0") or "0") or Decimal("0")
-        unit = _norm_unit(row.get("unit", "piece") or "piece")
+        stock_qty, stock_unit = _split_qty_unit(row.get("stock_quantity") or None)
+        plain_qty, plain_unit = _split_qty_unit(row.get("quantity") or None)
+        qty = (stock_qty if stock_qty is not None else plain_qty) or Decimal("0")
+        unit_col = (row.get("unit") or "").strip()
+        unit = _norm_unit(unit_col or stock_unit or plain_unit or "piece")
         category_raw = row.get("category", "")
         category = category_raw.strip().lower() if category_raw and category_raw.strip() else None
         purchase_price = _safe_decimal(row.get("last_purchase_price"))
