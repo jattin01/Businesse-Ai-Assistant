@@ -44,7 +44,7 @@ from app.services.push_notification_service import push_notification_service
 
 _logger = logging.getLogger(__name__)
 
-_VALID_TYPES = {"sale", "payment", "purchase", "expense", "query"}
+_VALID_TYPES = {"sale", "payment", "purchase", "expense", "query", "udhaar"}
 _HISTORY_LIMIT = 12
 # Older turns are a different conversation: feeding them to the AI makes it
 # reuse stale customer names in new transactions.
@@ -234,6 +234,19 @@ def _sale_reply(customer_name: str, amount: Decimal, pending: Decimal, is_credit
     return base
 
 
+def _balance_text(pending: Decimal) -> str:
+    if pending < 0:
+        return f"advance: ₹{-pending:,.0f}"
+    return f"baaki: ₹{pending:,.0f}"
+
+
+def _balance_line(pending: Decimal) -> str:
+    """Remaining dues, or the advance when the customer has paid extra."""
+    if pending < 0:
+        return f"💚 Advance: ₹{-pending:,.0f}"
+    return f"⏳ Remaining: ₹{pending:,.0f}"
+
+
 def _build_items(raw_items: list) -> list[ResponseItem]:
     return [
         ResponseItem(
@@ -256,6 +269,8 @@ def _build_push_payload(
         return "Sale completed", f"{customer_name}: Rs{amount:,.0f} transaction recorded."
     if tx_type == "payment":
         return "Payment received", f"{customer_name}: Rs{amount:,.0f} payment recorded."
+    if tx_type == "udhaar":
+        return "Purana baaki added", f"{customer_name}: Rs{amount:,.0f} purana baaki recorded."
     return "Transaction completed", f"{customer_name}: Rs{amount:,.0f} transaction recorded."
 
 
@@ -900,8 +915,20 @@ async def _process_tx(
             msg = "Kis customer ka hisaab chahiye? Naam likhiye"
             return msg, TransactionDetail(type="query", status="error", message=msg), None, None
 
-        customer = await customer_service.get_or_create(db, user_id, customer_name)
-        msg = f"👤 {customer.name} ka baaki: ₹{customer.pending:,.0f}"
+        # Only look up: a balance question must never create a customer
+        # (a misread name like "Diya Pahele" used to become a new customer).
+        matches = await customer_service.search_by_name_with_muril(db, user_id, customer_name)
+        exact = [c for c, _ in matches if c.name.strip().lower() == customer_name.strip().lower()]
+        if not matches:
+            msg = f"'{customer_name}' naam ka koi customer nahi mila"
+            return msg, TransactionDetail(type="query", status="error", message=msg), None, None
+        if not exact and len(matches) > 1:
+            lines = [f"'{customer_name}' naam ke {len(matches)} customer hain:"]
+            lines += [f"👤 {c.name}: {_balance_text(c.pending)}" for c, _ in matches[:5]]
+            msg = "\n".join(lines)
+            return msg, TransactionDetail(type="query", status="recorded", message=msg), None, None
+        customer = exact[0] if exact else matches[0][0]
+        msg = f"👤 {customer.name} ka {_balance_text(customer.pending)}"
         return msg, TransactionDetail(
             type="query",
             status="recorded",
@@ -920,6 +947,10 @@ async def _process_tx(
     except (ValueError, Exception):
         msg = "Amount sahi likhiye"
         return msg, TransactionDetail(type=tx_type, status="error", message=msg), None, None
+
+    if tx_type == "udhaar" and amount <= 0:
+        q = "Kitna purana baaki hai? Amount batao 💰"
+        return None, None, ChatResponse(reply=q, clarification_needed=q), None
 
     raw_items: list = tx.get("items", [])
     note: str | None = tx.get("note")
@@ -1725,7 +1756,7 @@ async def _record_confirmed(
         recorded_tx = await transaction_service.record_payment(db, user_id, customer, amount, note)
         msg = (
             f"✅ Payment received\n💰 ₹{amount:,.0f}\n👤 {customer.name}"
-            f"\n⏳ Remaining: ₹{customer.pending:,.0f}"
+            f"\n{_balance_line(customer.pending)}"
         )
         confirmed_log = {"transactions": [], "confidence": "high", "clarification_needed": None,
                          "__confirm_fp": fingerprint}
@@ -1749,6 +1780,38 @@ async def _record_confirmed(
                 total_amount=float(amount), amount_paid=float(amount),
                 customer_total_pending=float(customer.pending),
                 is_credit=False, items=[], note=note, message=msg,
+            )],
+        )
+
+    if tx_type == "udhaar":
+        recorded_tx = await transaction_service.record_udhaar(db, user_id, customer, amount)
+        msg = (
+            f"✅ Purana baaki add hua\n💰 ₹{amount:,.0f}\n👤 {customer.name}"
+            f"\n{_balance_line(customer.pending).replace('Remaining', 'Total baaki')}"
+        )
+        confirmed_log = {"transactions": [], "confidence": "high", "clarification_needed": None,
+                         "__confirm_fp": fingerprint}
+        phone_part = f" ({customer.phone})" if customer.phone else ""
+        await _log(db, user_id, f"[Confirmed: {customer.name}{phone_part}]", confirmed_log, msg)
+        await db.flush()
+        await db.commit()
+        await _send_transaction_push(
+            db,
+            user_id,
+            transaction_id=recorded_tx.id,
+            tx_type="udhaar",
+            customer_name=customer.name,
+            amount=amount,
+        )
+        return ChatResponse(
+            reply=msg,
+            transactions=[TransactionDetail(
+                type="udhaar", status="recorded",
+                customer_name=customer.name,
+                total_amount=float(amount), amount_paid=0.0,
+                pending_amount=float(amount),
+                customer_total_pending=float(customer.pending),
+                is_credit=True, items=[], note=transaction_service.UDHAAR_NOTE, message=msg,
             )],
         )
 

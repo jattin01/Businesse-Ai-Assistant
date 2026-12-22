@@ -10,6 +10,11 @@ from app.services.inventory_service import adjust_stock
 
 ZERO = Decimal("0")
 
+# Note on an old-dues (opening balance) entry. It is stored as a credit sale
+# so the app shows it like any udhaar, but it is not a sale made today:
+# it is left out of today's sales and the customer's total sale.
+UDHAAR_NOTE = "Purana baaki"
+
 
 async def record_sale(
     db: AsyncSession,
@@ -60,8 +65,31 @@ async def record_payment(
         note=note,
     )
     db.add(tx)
-    customer.pending = max(customer.pending - amount, ZERO)
+    # Paying more than the dues leaves a negative balance = advance with us.
+    customer.pending = customer.pending - amount
     customer.total_received += amount
+    return tx
+
+
+async def record_udhaar(
+    db: AsyncSession,
+    user_id: int,
+    customer: Customer,
+    amount: Decimal,
+) -> Transaction:
+    """Old dues the customer already owed before (opening balance)."""
+    tx = Transaction(
+        user_id=user_id,
+        customer_id=customer.id,
+        type="sale",
+        amount=amount,
+        pending_amount=amount,
+        is_credit=True,
+        items=[],
+        note=UDHAAR_NOTE,
+    )
+    db.add(tx)
+    customer.pending += amount
     return tx
 
 

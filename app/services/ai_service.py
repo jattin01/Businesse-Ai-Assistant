@@ -654,6 +654,22 @@ def _query_tx(name: str) -> dict:
     }
 
 
+def _udhaar_tx(name: str, amount: float) -> dict:
+    """Old dues the customer already owes (opening balance), no items."""
+    return {
+        "type": "udhaar",
+        "customer_name": name,
+        "total_amount": amount,
+        "amount_paid": 0,
+        "pending_amount": amount,
+        "is_credit": True,
+        "items": [],
+        "calculated_total": amount,
+        "total_matches": True,
+        "note": f"{name} ka purana baaki Rs{amount:.0f}",
+    }
+
+
 def _payment_tx(name: str, amount: float) -> dict:
     return {
         "type": "payment",
@@ -713,22 +729,48 @@ def _try_regex(clean: str) -> dict | None:
             combined.extend(sub["transactions"])
         return _wrap(combined)
 
+    # ── Old dues (udhaar / opening balance) ──────────────────────────────────
+    # "Arjun ka 700 baki h pahele ka" / "Rakesh ka credit ha 5308" /
+    # "Raju ka 500 udhaar hai" — a statement with an amount, not a question.
+    _dues = r"(?:baa?ki|udhaa?r|credit|bakaya)"
+    _tail = (
+        r"(?:\s+(?:hai|h|ha|he|hain|tha|thi|the|pahele|pehle|pahle|purana|"
+        r"purane|pichla|pichhla|ka|ki|ke|wala|likh|lo|do|karo|kar))*\s*\.?"
+    )
+    _rs = r"\s*(?:rupaye?|rupay|rupees?|rs|₹)?"
+    if "kitna" not in text and "?" not in text:
+        m = re.fullmatch(
+            rf"{_NAME}\s+(?:ka|ki|ke)\s+{_AMT}{_rs}\s+{_dues}{_tail}", text,
+        ) or re.fullmatch(
+            rf"{_NAME}\s+(?:ka|ki|ke)\s+{_dues}\s+(?:(?:hai|h|ha|he)\s+)?{_AMT}{_rs}{_tail}",
+            text,
+        )
+        if m:
+            return _wrap([_udhaar_tx(_title(m.group(1)), float(m.group(2)))])
+
     # ── Query ────────────────────────────────────────────────────────────────
+    # A balance question never carries an amount: "Rakesh ne 500 diya pahele
+    # ka baaki tha" is a payment, not "Diya Pahele ka baaki" — leave it to AI.
+    has_amount = bool(re.search(r"\d", text))
+
     # "Raju ka kitna baaki hai" / "Raju ka hisaab" / "Raju ka balance"
-    m = re.search(
-        rf"{_NAME}\s+ka\s+(?:kitna\s+)?(?:baaki|hisaab|balance|udhar)",
+    # Anchored at the start so a filler word is never read as the name.
+    m = None if has_amount else re.match(
+        rf"\s*{_NAME}\s+ka\s+(?:kitna\s+)?(?:baaki|hisaab|balance|udhar)",
         text,
     )
     if m:
         return _wrap([_query_tx(_title(m.group(1)))])
 
     # "kitna baaki hai Raju"
-    m = re.search(rf"kitna\s+(?:baaki|udhar)\s+(?:hai\s+)?{_NAME}", text)
+    m = None if has_amount else re.search(
+        rf"kitna\s+(?:baaki|udhar)\s+(?:hai\s+)?{_NAME}\s*\??$", text,
+    )
     if m:
         return _wrap([_query_tx(_title(m.group(1)))])
 
     # "Pappu pe kitna udhaar hai?" / "how much does Seema owe me"
-    m = re.fullmatch(
+    m = None if has_amount else re.fullmatch(
         rf"{_NAME}\s+(?:pe|par|pr)\s+kitna\s+(?:udhaa?r|baa?ki)(?:\s+(?:hai|h|he|bacha))?\s*\??",
         text,
     ) or re.fullmatch(rf"how\s+much\s+(?:does|do)\s+{_NAME}\s+owe(?:\s+me)?\s*\??", text)
@@ -815,7 +857,11 @@ sale      → customer ko maal diya, becha, supply kiya, de diya (goods givens t
 payment   → customer ne paisa diya, payment ki, clear kiya, wapas kiya (customer paid shopkeeper)
 purchase  → shopkeeper ne stock/maal kharida, supplier se liya/mangaya
 expense   → rent, bijli, labour, transport, petrol, maintenance, salary — shopkeeper ka kharch
-query     → balance check, kitna baaki, hisaab batao
+query     → balance check, kitna baaki, hisaab batao — a QUESTION, never has an amount
+udhaar    → customer ka PURANA baaki / opening balance batana, bina items ke:
+            "Arjun ka 700 baki h pahele ka", "Rakesh ka credit ha 5308",
+            "Raju ka 500 udhaar hai" → type "udhaar", total_amount = amount,
+            amount_paid 0, pending_amount = amount, is_credit true, items []
 
 ══════════════════════════════════════════════
 CUSTOMER vs SHOP EXPENSE — CRITICAL DISTINCTION
@@ -823,7 +869,8 @@ CUSTOMER vs SHOP EXPENSE — CRITICAL DISTINCTION
 CUSTOMER TRANSACTION (always needs customer_name):
   • Customer buys goods → type: "sale"
   • Customer pays money (full, partial, advance, installment) → type: "payment"
-  • Balance enquiry → type: "query"
+  • Balance enquiry (question, no amount) → type: "query"
+  • Customer's old dues stated WITH an amount, no items → type: "udhaar"
 
 SHOP EXPENSE (customer_name must be null):
   • Shopkeeper buys stock/inventory → type: "purchase"
@@ -859,7 +906,7 @@ PRONOUNS      : usne, wo, woh, uska, iska, isko, usi, unka, unhone, inhe, inko �
 ══════════════════════════════════════════════
 CUSTOMER IDENTIFICATION RULES
 ══════════════════════════════════════════════
-RULE C1 — Customer name REQUIRED for: sale, payment, query
+RULE C1 — Customer name REQUIRED for: sale, payment, query, udhaar
 RULE C2 — Customer name NOT needed for: purchase, expense → always set customer_name: null
 
 RULE C3 — CONTEXT-AWARE NAME RESOLUTION (read carefully):
@@ -998,7 +1045,7 @@ OUTPUT FORMAT
 {
   "transactions": [
     {
-      "type": "sale | payment | purchase | expense | query",
+      "type": "sale | payment | purchase | expense | query | udhaar",
       "customer_name": "string or null",
       "total_amount": number,
       "amount_paid": number or null,
@@ -1091,9 +1138,9 @@ QUANTITY RULES — MANDATORY:
   • quantity and rate can be asked TOGETHER in one message to save turns.
   • Once quantity is known, calculate subtotal = quantity × rate_per_unit.
 
-For PAYMENT / QUERY:
+For PAYMENT / QUERY / UDHAAR:
   Step 1 — customer_name missing → ask name
-  Step 2 — amount missing (for payment) → ask amount
+  Step 2 — amount missing (for payment / udhaar) → ask amount
 
 For PURCHASE / EXPENSE:
   Step 1 — amount missing → ask amount (no customer or product needed)
@@ -1249,6 +1296,16 @@ INPUT: "Priya ne 500 diya purane baaki ke liye"
 OUTPUT:
 {"transactions":[{"type":"payment","customer_name":"Priya","total_amount":500,"amount_paid":500,"pending_amount":null,"is_credit":false,"items":[],"calculated_total":500,"total_matches":true,"note":"Priya ne Rs500 baaki clear kiya"}],"confidence":"high","clarification_needed":null}
 
+EXAMPLE 11b — Customer's old dues (opening balance), not a question
+INPUT: "Arjun ka 700 baki h pahele ka"
+OUTPUT:
+{"transactions":[{"type":"udhaar","customer_name":"Arjun","total_amount":700,"amount_paid":0,"pending_amount":700,"is_credit":true,"items":[],"calculated_total":700,"total_matches":true,"note":"Arjun ka purana baaki Rs700"}],"confidence":"high","clarification_needed":null}
+
+EXAMPLE 11c — Payment against old dues ("diya" is not a name)
+INPUT: "Rakesh ne 500 diya pahele ka baaki tha"
+OUTPUT:
+{"transactions":[{"type":"payment","customer_name":"Rakesh","total_amount":500,"amount_paid":500,"pending_amount":null,"is_credit":false,"items":[],"calculated_total":500,"total_matches":true,"note":"Rakesh ne Rs500 purana baaki diya"}],"confidence":"high","clarification_needed":null}
+
 EXAMPLE 12 — Shopkeeper buys stock (no customer)
 INPUT: "aaj mandi se 10kg aata 35/kg liya"
 OUTPUT:
@@ -1298,8 +1355,11 @@ STRICT RULES — READ ALL CAREFULLY
 2.  ALWAYS calculate subtotal = qty × rate yourself.
 3.  If user total != calculated total → keep user total, set total_matches=false.
 4.  "baaki/baki/udhar" = pending on the sale, NOT a separate payment transaction.
+4b. "X ka <amount> baaki/credit/udhaar hai" with NO items = type "udhaar" (old dues),
+    NEVER "query". "X ne <amount> diya ... pahele ka baaki tha" = type "payment" of
+    that amount (paying old dues). A word after "ne" is never a customer name.
 5.  "X hi diya" or "sirf X diya" means amount_paid=X, pending = total - X.
-6.  items[] = [] ONLY for payment/expense/query. For SALE: items[] MUST be non-empty.
+6.  items[] = [] ONLY for payment/expense/query/udhaar. For SALE: items[] MUST be non-empty.
 6b. Every sale item MUST have quantity > 0 before the transaction can be confirmed.
     quantity=null is only acceptable while collecting data. NEVER finalize with null quantity.
     If only product names are given (no quantities), set quantity: null and ask immediately.

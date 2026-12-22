@@ -54,6 +54,26 @@ def test_regex_fast_path_leaves_complex_messages_to_ai(message):
     assert _try_regex(_preprocess(message)) is None
 
 
+@pytest.mark.parametrize("message, name, amount", [
+    ("Rakesh ka credit ha 5308", "Rakesh", 5308),
+    ("Arjun ka 700 baki h pahele ka", "Arjun", 700),
+    ("Raju ka 500 udhaar hai", "Raju", 500),
+    ("Raju ka baaki 1200 hai", "Raju", 1200),
+])
+def test_old_dues_statement_is_udhaar_not_query(message, name, amount):
+    tx = _try_regex(_preprocess(message))["transactions"][0]
+    assert (tx["type"], tx["customer_name"], tx["total_amount"]) == ("udhaar", name, amount)
+
+
+@pytest.mark.parametrize("message", [
+    "Rakesh ne 500 diya pahele ka baaki tha",  # payment, never "Diya Pahele" query
+    "Mohan ka 300 baaki hai kitna",
+])
+def test_message_with_amount_is_never_a_balance_query(message):
+    parsed = _try_regex(_preprocess(message))
+    assert parsed is None or all(t["type"] != "query" for t in parsed["transactions"])
+
+
 def test_customer_question_dropped_when_name_known():
     parsed = {
         "transactions": [{"type": "payment", "customer_name": "Pappu", "amount_paid": 300}],

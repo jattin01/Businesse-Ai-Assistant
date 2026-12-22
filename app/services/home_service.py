@@ -11,6 +11,7 @@ from app.models.customer import Customer
 from app.models.notification_log import NotificationLog
 from app.models.transaction import Transaction
 from app.models.user import User
+from app.services.transaction_service import UDHAAR_NOTE
 from app.schemas.home import (
     BusinessInfo,
     DailyStats,
@@ -66,6 +67,8 @@ async def get_home_data(db: AsyncSession, user_id: int) -> HomeResponse:
             func.coalesce(
                 func.sum(Transaction.amount).filter(
                     Transaction.type == "sale",
+                    # Old dues entered today are not today's sales.
+                    Transaction.note.is_distinct_from(UDHAAR_NOTE),
                     func.date(Transaction.created_at) == today,
                 ),
                 0,
@@ -90,8 +93,9 @@ async def get_home_data(db: AsyncSession, user_id: int) -> HomeResponse:
 
     # Total pending across all of this business's customers
     pending_result = await db.execute(
+        # Advances (negative balances) are not money owed to the shop.
         select(func.coalesce(func.sum(Customer.pending), 0)).where(
-            Customer.user_id == user_id
+            Customer.user_id == user_id, Customer.pending > 0
         )
     )
     total_pending = pending_result.scalar_one()
