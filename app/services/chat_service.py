@@ -67,13 +67,24 @@ _STATED_PAID_RE = re.compile(
     r"दिया|दिये|दिए|दी|दे\s+(?:दिया|दिए|गया|गई|गयी)|मिले|मिला|जमा|भेजे|भेजा)",
     re.IGNORECASE,
 )
-_PAID_PREFIX_RE = re.compile(r"\b(?:paid|received|mila|mile)\s+(?:rs\.?|₹)?\s*\d+", re.IGNORECASE)
-_PAID_FULL_RE = re.compile(
-    r"\b(?:pura|poora|pure|poore|full|saara|sara|saare|sab|paid\s+in\s+full)\b"
-    r"|\bpais[ae]\s+(?:de\s+(?:diy[ae]|gaya|gayi)|mil\s+gay[ae])"
-    r"|\bpaid\b|\bcash\b",
+_PAID_PREFIX_RE = re.compile(
+    r"\b(?:paid|received|mila|mile|upi|gpay|g\s*pay|paytm|phonepe|phone\s*pe|online|cash)"
+    r"\s+(?:se\s+|me\s+|mein\s+|kiye\s+|kiya\s+)?(?:rs\.?|₹)?\s*\d+"
+    r"|\d+\s*(?:rs\.?|₹|rupa?y[ae]?|rupees?)?\s*(?:upi|gpay|g\s*pay|paytm|phonepe|phone\s*pe|online)\b",
     re.IGNORECASE,
 )
+_PAID_FULL_RE = re.compile(
+    r"\b(?:pura|poora|pure|poore|puree|puri|poori|full|saara|sara|saare|sab|paid\s+in\s+full)\b"
+    r"|\bpais[ae]\s+(?:de\s+(?:diy[ae]|gaya|gayi)|mil\s+gay[ae]|diy[ae]|diye|mil[ae])"
+    r"|\bpaid\b|\bcash\b"
+    r"|पूरे|पूरा|पूरी|सारे|पैसे\s+(?:दे\s+)?(?:दिए|दिये|दिया|मिल\s+गए|मिले)",
+    re.IGNORECASE,
+)
+# The bot asked about money and the reply is just a number: that is the paid amount.
+_MONEY_QUESTION_RE = re.compile(r"\b(?:paisa|paise|payment|amount|kitna\s+mila|kitne\s+mile)\b",
+                                re.IGNORECASE)
+_BARE_NUMBER_RE = re.compile(r"^\s*(?:rs\.?|₹)?\s*(\d+(?:\.\d+)?)\s*(?:rs|rupa?y[ae]?|rupees?|रुपये|रुपए)?\s*[.!।]?\s*$",
+                             re.IGNORECASE)
 
 
 _DIGIT_GROUP_RE = re.compile(r"(?<=\d),(?=\d{2,3}\b)")
@@ -118,13 +129,24 @@ def _annotate_paid_statement(
     stated = _paid_statement(raw_message)
     amount = _stated_paid_amount(raw_message) if stated == "amount" else None
     if stated is None and pending_clarification:
+        bare = _BARE_NUMBER_RE.match(_plain_numbers(raw_message))
+        if bare and _MONEY_QUESTION_RE.search(pending_clarification.get("assistant_question") or ""):
+            stated, amount = "amount", float(bare.group(1))
+    if stated is None and pending_clarification:
         prev = (pending_clarification.get("full_ai_response") or {}).get("transactions") or []
         source = next((t for t in prev if t.get("paid_stated")), None)
         if source:
             stated, amount = source.get("paid_stated"), source.get("paid_stated_amount")
-    if stated is None:
-        return
     sales = [tx for tx in parsed.get("transactions") or [] if tx.get("type") == "sale"]
+    if stated is None:
+        # Nothing was said about money (here or earlier in this order): paid is 0.
+        # The model sometimes made one up from an item's amount ("10,000 की red
+        # rice" became Mila 10000) or from half the total.
+        for tx in sales:
+            if tx.get("amount_paid"):
+                _logger.info("dropped unstated paid amount %s", tx.get("amount_paid"))
+            tx["amount_paid"] = None
+        return
     for tx in sales:
         if len(sales) == 1 and stated == "amount" and amount is not None:
             # The shopkeeper's own number wins over the model's split, which
@@ -251,7 +273,7 @@ def _build_items(raw_items: list) -> list[ResponseItem]:
     return [
         ResponseItem(
             name=item.get("name", ""),
-            quantity=float(item.get("quantity", 0)),
+            quantity=float(item.get("quantity") or 0),
             unit=item.get("unit"),
             rate_per_unit=item.get("rate_per_unit"),
             subtotal=float(item.get("subtotal", 0)),
@@ -454,7 +476,7 @@ def _is_complete_sale(tx: dict) -> bool:
     for item in items:
         if not item.get("name"):
             return False
-        if item.get("quantity") is None:
+        if item.get("quantity") is None and ai_service.item_said_amount(item) <= 0:
             return False
     return True
 
@@ -583,6 +605,15 @@ async def _ambiguous_items_question(
 
 # ── Bug 2 Step 4: Order summary for confirmation ──────────────────────────────
 
+def _fmt_qty(qty) -> str:
+    """1.25 → "1.25", 9.74 → "9.74", 2.0 → "2" (up to 3 decimals, never rounded to a whole number)."""
+    try:
+        value = float(qty or 0)
+    except (TypeError, ValueError):
+        return str(qty)
+    return f"{round(value, 3):g}"
+
+
 def _build_order_summary(tx: dict) -> str:
     """
     Step 4 confirmation message.
@@ -603,10 +634,13 @@ def _build_order_summary(tx: dict) -> str:
         subtotal = float(item.get("subtotal") or 0)
         if item.get("learned_from"):
             name = f"{name} (pichhli baar wala)"
+        said = ai_service.item_said_amount(item)
         if rate is not None:
-            lines.append(f"  {name}: Rs{rate}/{unit} x {qty} = Rs{subtotal:.0f}")
+            lines.append(f"  {name}: Rs{rate}/{unit} x {_fmt_qty(qty)} = Rs{subtotal:.0f}")
+        elif said > 0:
+            lines.append(f"  {name}: Rs{said:.0f} ka (rate pending)")
         else:
-            lines.append(f"  {name}: {qty} {unit} (rate pending)")
+            lines.append(f"  {name}: {_fmt_qty(qty)} {unit} (rate pending)")
 
     lines.append(f"Total: Rs{total:.0f}")
     if tx.get("paid_unstated") and paid == 0:
@@ -711,10 +745,7 @@ async def _resolve_product_pick(
     item["name"] = best["product_name"]
     item["price_source"] = "inventory"
     item["rate_per_unit"] = float(price) if price else None
-    try:
-        item["subtotal"] = round(float(price) * float(item.get("quantity")), 2) if price else 0
-    except (TypeError, ValueError):
-        item["subtotal"] = 0
+    ai_service.price_line(item, price)
     _logger.info("product pick: '%s' → '%s'", target.get("name"), best["product_name"])
     await alias_service.record_pick(db, user_id, target.get("name") or "", best["product_name"])
     return {"transactions": [tx], "confidence": "high", "clarification_needed": None,
@@ -742,6 +773,38 @@ def _keep_resolved_products(parsed: dict, pending_clarification: dict | None) ->
             if picked and _norm_name(picked) != _norm_name(item.get("name")):
                 item["name"] = picked
                 item["price_source"] = "ambiguous"  # re-checked against the catalog below
+
+
+def _keep_order_context(parsed: dict, pending_clarification: dict | None) -> None:
+    """On a follow-up turn of the same order keep what was already known: the
+    rupee amount said for each line ("300 ke red rice") and the customer. The
+    model sometimes rebuilt the sale without them, then asked for the customer
+    or for quantities again."""
+    full = (pending_clarification or {}).get("full_ai_response") or {}
+    prev_sales = [t for t in full.get("transactions") or [] if t.get("type") == "sale"]
+    sales = [t for t in parsed.get("transactions") or [] if t.get("type") == "sale"]
+    if len(prev_sales) != 1 or len(sales) != 1:
+        return
+    prev, tx = prev_sales[0], sales[0]
+    resolved = {**(full.get("__resolved") or {}), **(parsed.get("__resolved") or {})}
+    said: dict[str, float] = {}
+    for item in prev.get("items") or []:
+        amount = ai_service.item_said_amount(item)
+        if amount > 0:
+            said[_norm_name(item.get("name"))] = amount
+            picked = resolved.get(_norm_name(item.get("name")))
+            if picked:
+                said[_norm_name(picked)] = amount
+    for item in tx.get("items") or []:
+        if ai_service.item_said_amount(item) <= 0:
+            amount = said.get(_norm_name(item.get("name")))
+            if amount:
+                item["amount_said"] = amount
+    if not tx.get("customer_name") and prev.get("customer_name"):
+        tx["customer_name"] = prev["customer_name"]
+        question = parsed.get("clarification_needed") or ""
+        if question and re.search(r"\b(?:customer|naam)\b", question, re.IGNORECASE):
+            parsed["clarification_needed"] = None
 
 
 _PRODUCT_ONLY_Q_RE = re.compile(r"\b(?:kaunsa|konsa|kaun\s+sa|which)\b", re.IGNORECASE)
@@ -778,7 +841,9 @@ async def _product_question_already_answered(
         if tx.get("amount_paid") is None:
             return False
         items = [i for i in tx.get("items") or [] if (i.get("name") or "").strip()]
-        if not items or any(i.get("quantity") in (None, 0) for i in items):
+        if not items or any(
+            i.get("quantity") in (None, 0) and ai_service.item_said_amount(i) <= 0 for i in items
+        ):
             return False
         statuses = await _validate_sale_items(db, user_id, items)
         if any(status != "found" for _, status, _ in statuses):
@@ -831,16 +896,16 @@ def _apply_db_prices(
             best = catalog_data["matches"][0]
             db_name = best["product_name"]
             db_price = best.get("last_sale_price") or best.get("last_purchase_price")
-            qty = float(item.get("quantity") or 0)
-            subtotal = round(float(db_price) * qty, 2) if db_price and qty else 0.0
-            new_items.append({
+            new_item = {
                 **item,
                 "name": db_name,
                 "rate_per_unit": float(db_price) if db_price else None,
-                "subtotal": subtotal,
                 "price_source": "inventory",
                 "unit": best.get("unit") or item.get("unit"),
-            })
+            }
+            # "300 ke red rice" keeps Rs300; quantity follows from the rate.
+            ai_service.price_line(new_item, db_price)
+            new_items.append(new_item)
         else:
             # ambiguous — keep as-is, rate stays null, excluded from total
             new_items.append(item)
@@ -1354,6 +1419,7 @@ async def handle_message(
 
     if parsed is not None:
         _keep_resolved_products(parsed, pending_clarification)
+        _keep_order_context(parsed, pending_clarification)
         _annotate_paid_statement(parsed, raw_message, pending_clarification)
         _default_unstated_payment(parsed)
 
@@ -1474,6 +1540,9 @@ async def handle_message(
                 for item in tx.get("items", [])
                 if (item.get("name") or "").strip()
                 and item.get("quantity") is None
+                # "40000 ke basmati": the amount is said, the quantity follows
+                # from the rate once the product is chosen — never ask it.
+                and ai_service.item_said_amount(item) <= 0
                 and item.get("price_source") != "not_found"
             ]
             if _missing_qty:

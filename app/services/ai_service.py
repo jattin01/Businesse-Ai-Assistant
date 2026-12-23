@@ -177,6 +177,9 @@ Rules for quantity:
     five/paanch/पाँच=5  seven/saat/सात=7  ten/das/दस=10  fifteen/pandrah/पंद्रह=15
     twenty/bees/बीस=20  fifty/pachaas/पचास=50  hundred/sow/sau/सौ=100
     Compound: "सट्टाईस सौ पचास" = 27×100+50 = 2750  |  "saat sow pachaas" = 750
+  - A RUPEE AMOUNT is NOT a quantity: "300 रुपये के red rice", "Rs 750 ka bullet rice",
+    "40000 rupees ka basmati" → quantity null (the money is the price of that line)
+  - Fractions are kept: 1.25 / 1.5 / 0.25 / 0.75 (never round to a whole number)
   - null if no quantity mentioned
 
 Rules for unit:
@@ -1058,7 +1061,8 @@ OUTPUT FORMAT
           "unit": "kg | piece | litre | meter | dozen | box | null",
           "rate_per_unit": number or null,
           "price_source": "inventory | ambiguous | not_found | user",
-          "subtotal": number
+          "subtotal": number,
+          "amount_said": number or null
         }
       ],
       "calculated_total": number,
@@ -1306,6 +1310,11 @@ INPUT: "Rakesh ne 500 diya pahele ka baaki tha"
 OUTPUT:
 {"transactions":[{"type":"payment","customer_name":"Rakesh","total_amount":500,"amount_paid":500,"pending_amount":null,"is_credit":false,"items":[],"calculated_total":500,"total_matches":true,"note":"Rakesh ne Rs500 purana baaki diya"}],"confidence":"high","clarification_needed":null}
 
+EXAMPLE 11d — Items said as rupee amounts (red rice Rs150/kg, bullet rice Rs77/kg in inventory)
+INPUT: "Rakesh ne 300 रुपये के red rice लिए और 750 रुपये के bullet rice"
+OUTPUT:
+{"transactions":[{"type":"sale","customer_name":"Rakesh","total_amount":1050,"amount_paid":null,"pending_amount":null,"is_credit":false,"items":[{"name":"red rice","quantity":2,"unit":"kg","rate_per_unit":150,"price_source":"inventory","subtotal":300,"amount_said":300},{"name":"bullet rice","quantity":9.74,"unit":"kg","rate_per_unit":77,"price_source":"inventory","subtotal":750,"amount_said":750}],"calculated_total":1050,"total_matches":true,"note":"Rakesh ko Rs1050 ka maal"}],"confidence":"high","clarification_needed":null}
+
 EXAMPLE 12 — Shopkeeper buys stock (no customer)
 INPUT: "aaj mandi se 10kg aata 35/kg liya"
 OUTPUT:
@@ -1355,6 +1364,17 @@ STRICT RULES — READ ALL CAREFULLY
 2.  ALWAYS calculate subtotal = qty × rate yourself.
 3.  If user total != calculated total → keep user total, set total_matches=false.
 4.  "baaki/baki/udhar" = pending on the sale, NOT a separate payment transaction.
+3b. ⚠ RUPEE-AMOUNT ITEMS: "300 रुपये के red rice", "Rs 750 ka bullet rice",
+    "40000 rupees ka basmati rice" = the shopkeeper said the MONEY for that line, not kg.
+    → amount_said = 300, subtotal = 300, quantity = 300 / rate_per_unit with up to 3
+      decimals (300/150 = 2, 750/77 = 9.74). NEVER put the rupees in quantity, NEVER round
+      the quantity to a whole number, NEVER change the line amount.
+    Keep amount_said on every later turn of the same order. If the shopkeeper says the
+    numbers were prices ("price bola tha", "rupaye ka tha", "galat judge kiya"), use them
+    as amount_said — do not ask for quantities.
+3c. QUANTITIES keep their fractions: 1.25 kg, 1.5 kg, 0.25 kg (pav), 0.75 kg — never round.
+3d. A CORRECTION changes only the items it names: keep the customer and all other items
+    of the pending order exactly as they were.
 4b. "X ka <amount> baaki/credit/udhaar hai" with NO items = type "udhaar" (old dues),
     NEVER "query". "X ne <amount> diya ... pahele ka baaki tha" = type "payment" of
     that amount (paying old dues). A word after "ne" is never a customer name.
@@ -1477,7 +1497,7 @@ def _resolve_spoken_numbers(text: str) -> str:
     return text
 
 
-_FRAC_UNIT = r"(?=\s*(?:kilo|kg|kgs|litre|liter|ltr|dozen|packet|pkt|bori|gram|sau|so|100|hazar|hazaar|1000)\b)"
+_FRAC_UNIT = r"(?=\s*(?:kilo|kg|kgs|litre|liter|ltr|dozen|packet|pkt|bori|gram|pav|paav|sau|so|100|hazar|hazaar|1000)\b)"
 _FRAC_NUM = r"(\d+(?:\.\d+)?|" + "|".join(sorted(_HINDI_ONES, key=len, reverse=True)) + r")"
 
 
@@ -1489,6 +1509,56 @@ def _fmt_num(value: float) -> str:
     return f"{value:g}"
 
 
+# Devanagari fraction / unit / small-number words → the Roman forms the rules
+# below understand ("सवा किलो" → "sava kilo" → 1.25). Devanagari letters are not
+# all \\w in Python, so word edges are explicit.
+_DEV = "\u0900-\u097F"
+_DEV_WORDS: tuple[tuple[str, str], ...] = (
+    (r"सवा", "sava"), (r"साढ़े|साढे|साड़े", "sade"), (r"पौने", "paune"),
+    (r"डेढ़|डेढ|ड़ेढ़", "dedh"), (r"ढाई|अढ़ाई|अढाई", "dhai"),
+    (r"आधा|आधे|आधी", "aadha"), (r"पाव|पौवा|पौआ|पावा", "pav"),
+    (r"किलो|किग्रा|केजी", "kilo"), (r"ग्राम", "gram"), (r"लीटर|लिटर", "litre"),
+)
+# Small numbers only right before a unit / fraction word: a bare "दो" is
+# usually the verb "give" ("दे दो"), never touch that.
+_DEV_NUMS = {
+    "एक": "1", "दो": "2", "तीन": "3", "चार": "4", "पांच": "5", "पाँच": "5",
+    "छह": "6", "छः": "6", "सात": "7", "आठ": "8", "नौ": "9", "दस": "10",
+}
+_UNIT_AHEAD = r"(?=\s*(?:kilo|kg|kgs|gram|litre|pav|किलो|ग्राम|लीटर|पाव)\b)"
+_PAV_WORD = r"(?:pav|paav|pao|paw|pauwa|pava|paava)"
+
+
+def _devanagari_quantities(text: str) -> str:
+    text = text.translate(str.maketrans("०१२३४५६७८९", "0123456789"))
+    for word, roman in _DEV_WORDS:
+        text = re.sub(rf"(?<![{_DEV}])(?:{word})(?![{_DEV}])", roman, text)
+    for word, digit in _DEV_NUMS.items():
+        text = re.sub(rf"(?<![{_DEV}]){word}(?![{_DEV}]){_UNIT_AHEAD}", digit, text)
+    return text
+
+
+def _resolve_pav(text: str) -> str:
+    """pav = a quarter kilo: "pav kg" / "ek pav" → 0.25 kg, "3 pav" → 0.75 kg.
+    "pav bhaji" / "4 pav bread" stay as they are (pav is also a bread roll)."""
+    not_bread = r"(?!\s*(?:bhaji|bhajji|bread|bun|roti|wala\s+bread))"
+
+    def to_kg(m: re.Match) -> str:
+        count = _frac_base(m.group(1)) if m.group(1) else 1.0
+        return f"{_fmt_num(count * 0.25)} kg"
+
+    # "pav kg" / "1 pav kilo" / "2 pav" (a number or a unit must be there)
+    text = re.sub(
+        rf"\b(?:{_FRAC_NUM}\s+)?{_PAV_WORD}\s+(?:kilo|kg|kgs)\b",
+        to_kg, text, flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        rf"\b{_FRAC_NUM}\s+{_PAV_WORD}\b{not_bread}",
+        to_kg, text, flags=re.IGNORECASE,
+    )
+    return text
+
+
 def _resolve_fractions(text: str) -> str:
     """Hindi fraction words → numbers, so "sava kilo" is 1.25 and not left to
     the model's guess ("sava" was read as 0.5).
@@ -1497,6 +1567,7 @@ def _resolve_fractions(text: str) -> str:
       aadha before a unit = 0.5; "dedh sau" → 150.
     """
     flags = re.IGNORECASE
+    text = _devanagari_quantities(text)
     text = re.sub(rf"\b(?:sava|savaa|sawa|sawaa)\s+{_FRAC_NUM}\b",
                   lambda m: _fmt_num(_frac_base(m.group(1)) + 0.25), text, flags=flags)
     text = re.sub(rf"\b(?:sade|saade|sadhe|saadhe)\s+{_FRAC_NUM}\b",
@@ -1508,6 +1579,7 @@ def _resolve_fractions(text: str) -> str:
     text = re.sub(r"\b(?:dedh|derh|dedhh|deodh)\b", "1.5", text, flags=flags)
     text = re.sub(r"\b(?:dhai|dhaai|dhaayi|dhayi|adhai|adhaai|dhaee)\b", "2.5", text, flags=flags)
     text = re.sub(rf"\b(?:aadha|adha|aadhaa|aadhe|adhe|aada){_FRAC_UNIT}", "0.5", text, flags=flags)
+    text = _resolve_pav(text)
     # "1.5 sau" / "2.5 hazar" → 150 / 2500
     text = re.sub(r"\b(\d+\.\d+)\s+(?:sau|so|100)\b",
                   lambda m: _fmt_num(float(m.group(1)) * 100), text, flags=flags)
@@ -1804,10 +1876,8 @@ async def _apply_found_catalog_names(
             item["name"] = best["product_name"]
             item["price_source"] = "inventory"
             item["rate_per_unit"] = float(price) if price else None
-            try:
-                item["subtotal"] = round(float(price) * float(qty), 2) if price and qty else 0
-            except (TypeError, ValueError):
-                item["subtotal"] = 0
+            del qty
+            price_line(item, price)
             item["unit"] = item.get("unit") or best.get("unit")
     return parsed
 
@@ -1918,6 +1988,113 @@ _CUSTOMER_BOUGHT_RE = re.compile(
 )
 
 
+# "300 रुपये के red rice" / "Rs 750 ka bullet rice": the money said for one line.
+_RUPEE_WORD = r"(?:rupa?y[ae]?|rupees?|rupay|रुपये|रुपए|रूपये|रुपया|रुपय|रु\.?)"
+_LINK_WORD = r"(?:ke|ka|ki|के|का|की)"
+_AMOUNT_LINE_RE = re.compile(
+    rf"(?:\bRs\s*(\d+(?:\.\d+)?)\s*(?:{_RUPEE_WORD}\s*)?|(?<![\d.])(\d+(?:\.\d+)?)\s*{_RUPEE_WORD}\s*)"
+    rf"{_LINK_WORD}(?=\s)",
+    re.IGNORECASE,
+)
+_QTY_FIRST_RE = re.compile(rf"^\s*\d+(?:\.\d+)?\s*(?:{_QTY_UNIT}|kilo)\b", re.IGNORECASE)
+_GENERIC_NAME_WORDS = {"rice", "chawal", "chaawal", "राइस", "चावल"}
+
+
+def _said_amount_segments(clean: str) -> list[tuple[float, str]]:
+    """(amount, text that follows it up to the next amount) for every
+    "<amount> rupees ke <product>" in the message."""
+    matches = list(_AMOUNT_LINE_RE.finditer(clean))
+    segments: list[tuple[float, str]] = []
+    for i, m in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(clean)
+        segment = clean[m.end():end].strip()
+        if _QTY_FIRST_RE.match(segment):
+            continue  # "300 ke 2 kg ..." — a quantity is given, the money is not per line
+        segments.append((float(m.group(1) or m.group(2)), segment.lower()))
+    return segments
+
+
+def _attach_said_amounts(items: list[dict], clean: str) -> None:
+    """Put each "<amount> ke <product>" amount on its item (amount_said): by a
+    distinctive word of the name, then — when the counts agree — by order."""
+    segments = _said_amount_segments(clean)
+    if not segments or not items:
+        return
+    free = [i for i in items if not item_said_amount(i)]
+    left = list(segments)
+    for item in list(free):
+        words = [w for w in str(item.get("name") or "").lower().split()
+                 if w not in _GENERIC_NAME_WORDS and len(w) > 2]
+        for seg in left:
+            if words and any(w in seg[1] for w in words):
+                item["amount_said"] = seg[0]
+                free.remove(item)
+                left.remove(seg)
+                break
+    if free and len(free) == len(left):
+        for item, seg in zip(free, left):
+            item["amount_said"] = seg[0]
+
+
+def item_said_amount(item: dict) -> float:
+    try:
+        return float(item.get("amount_said") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def price_line(item: dict, rate: Any) -> None:
+    """Set an item's subtotal from its rate. A line said in rupees keeps that
+    amount and gets quantity = amount / rate (3 decimals, never rounded to a
+    whole number); otherwise subtotal = rate × quantity."""
+    try:
+        rate_f = float(rate) if rate else 0.0
+    except (TypeError, ValueError):
+        rate_f = 0.0
+    said = item_said_amount(item)
+    if rate_f > 0 and said > 0:
+        item["quantity"] = round(said / rate_f, 3)
+        item["subtotal"] = round(said, 2)
+        return
+    try:
+        qty = float(item.get("quantity") or 0)
+    except (TypeError, ValueError):
+        qty = 0.0
+    item["subtotal"] = round(rate_f * qty, 2) if rate_f and qty else 0
+
+
+_SELF_BUY_RE = re.compile(
+    r"^\s*(?:(?:main|mai|maine|mene|humne|hamne|hum\s+ne|ham\s+ne)\b|हमने|हम\s+ने|मैंने|मैने|मेंने|हमलोगों\s+ने)",
+    re.IGNORECASE,
+)
+_BUY_VERB_RE = re.compile(
+    r"(?:\b(?:liya|liye|li|kharida|kharide|kharidi|mangaya|mangwaya|mangvaya)\b"
+    r"|लिया|लिए|लिये|खरीदा|खरीदे|खरीदी|मंगाया|मंगवाया)",
+    re.IGNORECASE,
+)
+_GIVE_TO_RE = re.compile(r"\bko\b|(?<![\u0900-\u097F])को(?![\u0900-\u097F])", re.IGNORECASE)
+_CUSTOMER_Q_RE = re.compile(r"\b(?:customer|naam|kis|kaun|kisko)\b", re.IGNORECASE)
+
+
+def _self_purchase(parsed: dict, clean: str) -> None:
+    """"हमने अभी 3,000 रुपए के brown rice लिए" — the shop itself bought stock:
+    a purchase, not a sale to a customer (and no customer question)."""
+    if not (_SELF_BUY_RE.search(clean) and _BUY_VERB_RE.search(clean)
+            and not _GIVE_TO_RE.search(clean)):
+        return
+    changed = False
+    for tx in parsed.get("transactions") or []:
+        if tx.get("type") == "sale" and not tx.get("customer_name"):
+            tx["type"] = "purchase"
+            tx["customer_name"] = None
+            tx["amount_paid"] = tx.get("amount_paid") or None
+            tx.pop("paid_unstated", None)
+            changed = True
+    question = parsed.get("clarification_needed") or ""
+    if changed and question and _CUSTOMER_Q_RE.search(question):
+        parsed["clarification_needed"] = None
+
+
 def _apply_message_rules(parsed: dict | None, clean: str) -> dict | None:
     """
     Deterministic fixes from the shopkeeper's own words:
@@ -1931,6 +2108,18 @@ def _apply_message_rules(parsed: dict | None, clean: str) -> dict | None:
     if not parsed:
         return parsed
     txs = parsed.get("transactions") or []
+    _self_purchase(parsed, clean)
+    for tx in txs:
+        if tx.get("type") not in ("sale", "purchase"):
+            continue
+        items = tx.get("items") or []
+        _attach_said_amounts(items, clean)
+        for item in items:
+            if item_said_amount(item) > 0 and item.get("rate_per_unit"):
+                price_line(item, item.get("rate_per_unit"))
+        if tx.get("type") == "purchase" and items and all(item_said_amount(i) > 0 for i in items):
+            tx["total_amount"] = round(sum(item_said_amount(i) for i in items), 2)
+            tx["amount_paid"] = tx["total_amount"]
     khata = bool(_KHATA_RE.search(clean))
     bought = _CUSTOMER_BOUGHT_RE.search(clean)
     for tx in txs:
@@ -1966,7 +2155,10 @@ def _apply_message_rules(parsed: dict | None, clean: str) -> dict | None:
 
 
 _PAY_PART_RE = re.compile(
-    r"\b(?:paisa|paise|payment|amount)\b|\bkitna\s+mila\b|\bkitne\s+mile\b", re.IGNORECASE,
+    r"\b(?:paisa|paise|payment|amount)\b|\bkitna\s+mila\b|\bkitne\s+mile\b"
+    # a bare "Kitna diya?" on a sale is the money question too
+    r"|^\s*kitna\s+diya\s*\??\s*$",
+    re.IGNORECASE,
 )
 
 
@@ -1985,7 +2177,11 @@ def _drop_not_found_product_question(parsed: dict) -> None:
         return
     for tx in sales:
         items = tx.get("items") or []
-        if not items or any(not (i.get("name") or "").strip() or i.get("quantity") in (None, 0) for i in items):
+        if not items or any(
+            not (i.get("name") or "").strip()
+            or (i.get("quantity") in (None, 0) and item_said_amount(i) <= 0)
+            for i in items
+        ):
             return
         if not any(i.get("price_source") == "not_found" for i in items):
             return
