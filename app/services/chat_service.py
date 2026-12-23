@@ -175,7 +175,7 @@ def _quantity_question(names: list[str], parsed: dict) -> str:
         for tx in (parsed.get("transactions") or [])
     )
     del amount_missing  # payment is never asked on a sale (shop's decision)
-    return f"Kitna diya? {label or 'Product'} ki quantity batao"
+    return f"{label or 'Product'} ki quantity batao"
 
 
 _STARTER_RE = re.compile(
@@ -614,6 +614,26 @@ def _fmt_qty(qty) -> str:
     return f"{round(value, 3):g}"
 
 
+_LOOSE_KG_RE = re.compile(
+    r"\b(?:rice|chawal|chaawal|chawl|basmati|mansoori|masoori|masuri|kolam|miniket)\b|चावल|राइस|बासमती",
+    re.IGNORECASE,
+)
+
+
+def _item_unit(inventory_unit: str | None, said_unit: str | None, name: str | None) -> str:
+    """Unit to show and save for a line. "piece" is only the import default, so a
+    unit the shopkeeper said wins over it, and rice sold loose is in kg."""
+    inv = (inventory_unit or "").strip().lower()
+    said = (said_unit or "").strip().lower()
+    if inv and inv != "piece":
+        return inv
+    if said and said != "piece":
+        return said
+    if _LOOSE_KG_RE.search(name or ""):
+        return "kg"
+    return inv or said or "piece"
+
+
 def _build_order_summary(tx: dict) -> str:
     """
     Step 4 confirmation message.
@@ -629,14 +649,14 @@ def _build_order_summary(tx: dict) -> str:
     for item in items:
         name = item.get("name") or ""
         qty = item.get("quantity") or 0
-        unit = item.get("unit") or "piece"
+        unit = _item_unit(item.get("unit"), None, item.get("name"))
         rate = item.get("rate_per_unit")
         subtotal = float(item.get("subtotal") or 0)
         if item.get("learned_from"):
             name = f"{name} (pichhli baar wala)"
         said = ai_service.item_said_amount(item)
         if rate is not None:
-            lines.append(f"  {name}: Rs{rate}/{unit} x {_fmt_qty(qty)} = Rs{subtotal:.0f}")
+            lines.append(f"  {name}: Rs{_fmt_qty(rate)}/{unit} x {_fmt_qty(qty)} = Rs{subtotal:.0f}")
         elif said > 0:
             lines.append(f"  {name}: Rs{said:.0f} ka (rate pending)")
         else:
@@ -661,7 +681,7 @@ def _build_transaction_draft(tx: dict) -> TransactionDraft:
         TransactionDraftItem(
             name=item.get("name", ""),
             quantity=float(item.get("quantity") or 0),
-            unit=item.get("unit"),
+            unit=_item_unit(item.get("unit"), None, item.get("name")),
             rate_per_unit=float(item.get("rate_per_unit") or 0),
             subtotal=float(item.get("subtotal") or 0),
             price_source=item.get("price_source", "user"),
@@ -745,6 +765,7 @@ async def _resolve_product_pick(
     item["name"] = best["product_name"]
     item["price_source"] = "inventory"
     item["rate_per_unit"] = float(price) if price else None
+    item["unit"] = _item_unit(best.get("unit"), item.get("unit"), best["product_name"])
     ai_service.price_line(item, price)
     _logger.info("product pick: '%s' → '%s'", target.get("name"), best["product_name"])
     await alias_service.record_pick(db, user_id, target.get("name") or "", best["product_name"])
@@ -811,6 +832,10 @@ _PRODUCT_ONLY_Q_RE = re.compile(r"\b(?:kaunsa|konsa|kaun\s+sa|which)\b", re.IGNO
 _OTHER_Q_RE = re.compile(
     r"\b(?:paisa|paise|amount|kitna|kitni|kitne|quantity|naam|customer|mobile)\b", re.IGNORECASE,
 )
+# "Basmati rice ka rate kya hai?" / "Basmati rice ka quantity batao" — asked
+# about a line whose rupee amount was already said.
+_LINE_Q_RE = re.compile(r"\b(?:rate|quantity|qty|bhav|bhaav)\b", re.IGNORECASE)
+_NOT_LINE_Q_RE = re.compile(r"\b(?:paisa|paise|amount|naam|customer|mobile|diya|mila)\b", re.IGNORECASE)
 
 
 _SOUND_TAG_RE = re.compile(r"\[[^\]\n]{1,40}\]")
@@ -832,7 +857,9 @@ async def _product_question_already_answered(
 ) -> bool:
     """True when the model's question only asks which product, and every sale
     item is settled by the catalog or this shop's learned picks."""
-    if not _PRODUCT_ONLY_Q_RE.search(question or "") or _OTHER_Q_RE.search(question or ""):
+    product_only = _PRODUCT_ONLY_Q_RE.search(question or "") and not _OTHER_Q_RE.search(question or "")
+    line_only = _LINE_Q_RE.search(question or "") and not _NOT_LINE_Q_RE.search(question or "")
+    if not (product_only or line_only):
         return False
     sales = [t for t in parsed.get("transactions") or [] if t.get("type") == "sale"]
     if not sales:
@@ -848,6 +875,12 @@ async def _product_question_already_answered(
         statuses = await _validate_sale_items(db, user_id, items)
         if any(status != "found" for _, status, _ in statuses):
             return False
+        if line_only and not product_only:
+            for item, _, catalog_data in statuses:
+                best = (catalog_data.get("matches") or [{}])[0]
+                has_rate = best.get("last_sale_price") or best.get("last_purchase_price")
+                if ai_service.item_said_amount(item) <= 0 and not has_rate:
+                    return False  # a real rate question: the shop has no price for it
     return True
 
 
@@ -901,7 +934,7 @@ def _apply_db_prices(
                 "name": db_name,
                 "rate_per_unit": float(db_price) if db_price else None,
                 "price_source": "inventory",
-                "unit": best.get("unit") or item.get("unit"),
+                "unit": _item_unit(best.get("unit"), item.get("unit"), db_name),
             }
             # "300 ke red rice" keeps Rs300; quantity follows from the rate.
             ai_service.price_line(new_item, db_price)

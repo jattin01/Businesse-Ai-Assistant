@@ -1993,9 +1993,13 @@ _RUPEE_WORD = r"(?:rupa?y[ae]?|rupees?|rupay|रुपये|रुपए|रू
 _LINK_WORD = r"(?:ke|ka|ki|के|का|की)"
 _AMOUNT_LINE_RE = re.compile(
     rf"(?:\bRs\s*(\d+(?:\.\d+)?)\s*(?:{_RUPEE_WORD}\s*)?|(?<![\d.])(\d+(?:\.\d+)?)\s*{_RUPEE_WORD}\s*)"
-    rf"{_LINK_WORD}(?=\s)",
+    # "150 रुपये का, brown rice" — a comma may follow the link word
+    rf"{_LINK_WORD}(?=[\s,]|$)",
     re.IGNORECASE,
 )
+# A line ends at "।", a full stop (not a decimal point), "?", "!" or a new line:
+# "450 का kali mirch rice लिया। 2 kg brown rice" — the Rs450 is not brown rice's.
+_LINE_END_RE = re.compile(r"[।\n?!]|(?<!\d)\.|\.(?!\d)")
 _QTY_FIRST_RE = re.compile(rf"^\s*\d+(?:\.\d+)?\s*(?:{_QTY_UNIT}|kilo)\b", re.IGNORECASE)
 _GENERIC_NAME_WORDS = {"rice", "chawal", "chaawal", "राइस", "चावल"}
 
@@ -2007,7 +2011,8 @@ def _said_amount_segments(clean: str) -> list[tuple[float, str]]:
     segments: list[tuple[float, str]] = []
     for i, m in enumerate(matches):
         end = matches[i + 1].start() if i + 1 < len(matches) else len(clean)
-        segment = clean[m.end():end].strip()
+        segment = _LINE_END_RE.split(clean[m.end():end], maxsplit=1)[0]
+        segment = segment.strip(" ,")
         if _QTY_FIRST_RE.match(segment):
             continue  # "300 ke 2 kg ..." — a quantity is given, the money is not per line
         segments.append((float(m.group(1) or m.group(2)), segment.lower()))
@@ -2031,6 +2036,8 @@ def _attach_said_amounts(items: list[dict], clean: str) -> None:
                 free.remove(item)
                 left.remove(seg)
                 break
+    # A line with its own quantity ("2 kg brown rice") never takes an amount by order.
+    free = [i for i in free if not i.get("qty_said")]
     if free and len(free) == len(left):
         for item, seg in zip(free, left):
             item["amount_said"] = seg[0]
@@ -2052,6 +2059,16 @@ def price_line(item: dict, rate: Any) -> None:
     except (TypeError, ValueError):
         rate_f = 0.0
     said = item_said_amount(item)
+    if said > 0 and item.get("qty_said"):
+        # "Rs250 ka basmati … 3 kg": both said — keep both, the rate follows.
+        try:
+            qty_said = float(item.get("quantity") or 0)
+        except (TypeError, ValueError):
+            qty_said = 0.0
+        if qty_said > 0:
+            item["rate_per_unit"] = round(said / qty_said, 2)
+            item["subtotal"] = round(said, 2)
+            return
     if rate_f > 0 and said > 0:
         item["quantity"] = round(said / rate_f, 3)
         item["subtotal"] = round(said, 2)
@@ -2095,6 +2112,21 @@ def _self_purchase(parsed: dict, clean: str) -> None:
         parsed["clarification_needed"] = None
 
 
+def _mark_said_quantities(items: list[dict], clean: str) -> None:
+    """qty_said = True on an item whose quantity the shopkeeper wrote with a unit
+    in this message ("3kg", "1.25 kg"), so a rupee amount never overwrites it."""
+    for item in items:
+        try:
+            qty = float(item.get("quantity") or 0)
+        except (TypeError, ValueError):
+            continue
+        if qty <= 0:
+            continue
+        number = f"{round(qty, 3):g}"
+        if re.search(rf"(?<![\d.]){re.escape(number)}(?:\.0+)?\s*(?:{_QTY_UNIT})\b", clean, re.IGNORECASE):
+            item["qty_said"] = True
+
+
 def _apply_message_rules(parsed: dict | None, clean: str) -> dict | None:
     """
     Deterministic fixes from the shopkeeper's own words:
@@ -2113,6 +2145,7 @@ def _apply_message_rules(parsed: dict | None, clean: str) -> dict | None:
         if tx.get("type") not in ("sale", "purchase"):
             continue
         items = tx.get("items") or []
+        _mark_said_quantities(items, clean)
         _attach_said_amounts(items, clean)
         for item in items:
             if item_said_amount(item) > 0 and item.get("rate_per_unit"):
