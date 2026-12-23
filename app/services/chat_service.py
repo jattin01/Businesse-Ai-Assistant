@@ -620,6 +620,10 @@ _LOOSE_KG_RE = re.compile(
 )
 
 
+# A restaurant's "jeera rice (full)" / "rajma chawal (half)" is a plate, not kg.
+_PLATE_RE = re.compile(r"\b(?:full|half|plate|thali|fried|steamed)\b", re.IGNORECASE)
+
+
 def _item_unit(inventory_unit: str | None, said_unit: str | None, name: str | None) -> str:
     """Unit to show and save for a line. "piece" is only the import default, so a
     unit the shopkeeper said wins over it, and rice sold loose is in kg."""
@@ -629,7 +633,7 @@ def _item_unit(inventory_unit: str | None, said_unit: str | None, name: str | No
         return inv
     if said and said != "piece":
         return said
-    if _LOOSE_KG_RE.search(name or ""):
+    if _LOOSE_KG_RE.search(name or "") and not _PLATE_RE.search(name or ""):
         return "kg"
     return inv or said or "piece"
 

@@ -77,6 +77,12 @@ def test_made_up_quantity_still_follows_the_amount():
     ("packet", None, "basmati rice", "packet"),
     (None, None, "heritage basmati rice super xl", "kg"),
     ("litre", None, "oil", "litre"),
+    # restaurant dishes (user 12) stay per plate
+    ("piece", None, "jeera rice (full)", "piece"),
+    ("piece", None, "rajma chawal (half)", "piece"),
+    ("piece", None, "mushroom fried rice (full)", "piece"),
+    ("piece", None, "steamed rice (half)", "piece"),
+    ("piece", None, "double chabi golden sella basmati", "kg"),
 ])
 def test_item_unit(inv, said, name, expected):
     assert _item_unit(inv, said, name) == expected
